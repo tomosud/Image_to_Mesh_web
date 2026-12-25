@@ -54,7 +54,6 @@ async function reduceMesh(request) {
     }
     if (request.smooth) smoothBoundaryScreenSpace(compact, params);
     const reduced = simplifyCompactMesh(compact, simplifier, params);
-    const artifactStats = request.smooth ? pruneBoundaryArtifacts(reduced, params) : { removedFaces: 0 };
     reduced.normals = computeVertexNormals(reduced.positions, reduced.index);
     const elapsed = performance.now() - started;
     return {
@@ -72,7 +71,6 @@ async function reduceMesh(request) {
             dispRef: reduced.dispRef,
             lockedBorderVerts: reduced.lockedBorderVerts,
             totalBorderVerts: reduced.totalBorderVerts,
-            removedArtifactFaces: artifactStats.removedFaces,
             ms: elapsed
         }
     };
@@ -395,112 +393,6 @@ function createFarBorderVertexLock(index, positions, vertexCount, dispRef, param
     if (stats.totalBorderVerts === 0) return stats;
     stats.vertexLock = vertexLock;
     return stats;
-}
-
-function pruneBoundaryArtifacts(mesh, params) {
-    const stats = { removedFaces: 0 };
-    if (!params.CLEAN_BOUNDARY_ARTIFACTS || !mesh || !mesh.index || mesh.index.length < 3) return stats;
-    const vertexCount = mesh.positions.length / 3;
-    const boundaryNeighbors = collectBoundaryNeighbors(mesh.index, vertexCount);
-    const boundaryVertex = new Uint8Array(vertexCount);
-    for (let i = 0; i < vertexCount; i++) {
-        if (boundaryNeighbors[i] && boundaryNeighbors[i].length > 0) boundaryVertex[i] = 1;
-    }
-    const screen = createScreenCellPositions(mesh.positions, mesh.uvs, params);
-    const source = mesh.index;
-    const kept = new Uint32Array(source.length);
-    let keptCount = 0;
-    const minAltitude = Number.isFinite(params.BOUNDARY_ARTIFACT_MIN_ALTITUDE_CELLS)
-        ? params.BOUNDARY_ARTIFACT_MIN_ALTITUDE_CELLS
-        : 0.75;
-
-    for (let i = 0; i < source.length; i += 3) {
-        const a = source[i], b = source[i + 1], c = source[i + 2];
-        const boundaryCount = boundaryVertex[a] + boundaryVertex[b] + boundaryVertex[c];
-        let remove = false;
-        if (boundaryCount === 3) {
-            remove = true;
-        } else if (boundaryCount === 2) {
-            remove = isThinBoundaryTriangle(a, b, c, boundaryVertex, screen, minAltitude);
-        }
-        if (remove) {
-            stats.removedFaces++;
-            continue;
-        }
-        kept[keptCount++] = a;
-        kept[keptCount++] = b;
-        kept[keptCount++] = c;
-    }
-    if (stats.removedFaces > 0) {
-        mesh.index = kept.slice(0, keptCount);
-        compactMeshByIndex(mesh);
-    }
-    return stats;
-}
-
-function createScreenCellPositions(positions, uvs, params) {
-    const vertexCount = positions.length / 3;
-    const dims = getGridSize(uvs, vertexCount, params);
-    const out = new Float32Array(vertexCount * 2);
-    const useIntrinsics = hasValidIntrinsics(params);
-    for (let i = 0; i < vertexCount; i++) {
-        const pi = i * 3;
-        const z = positions[pi + 2];
-        let u01 = uvs[i * 2];
-        let v01 = 1 - uvs[i * 2 + 1];
-        if (useIntrinsics && Number.isFinite(z) && Math.abs(z) > 1e-8) {
-            u01 = params.cx + (-positions[pi] / z) * params.fx;
-            v01 = params.cy + (-positions[pi + 1] / z) * params.fy;
-        }
-        out[i * 2] = u01 * Math.max(1, dims.width - 1);
-        out[i * 2 + 1] = v01 * Math.max(1, dims.height - 1);
-    }
-    return out;
-}
-
-function isThinBoundaryTriangle(a, b, c, boundaryVertex, screen, minAltitude) {
-    if (boundaryVertex[a] && boundaryVertex[b]) return pointSegmentDistance(c, a, b, screen) < minAltitude;
-    if (boundaryVertex[b] && boundaryVertex[c]) return pointSegmentDistance(a, b, c, screen) < minAltitude;
-    return pointSegmentDistance(b, c, a, screen) < minAltitude;
-}
-
-function pointSegmentDistance(point, edgeA, edgeB, screen) {
-    const px = screen[point * 2], py = screen[point * 2 + 1];
-    const ax = screen[edgeA * 2], ay = screen[edgeA * 2 + 1];
-    const bx = screen[edgeB * 2], by = screen[edgeB * 2 + 1];
-    const dx = bx - ax, dy = by - ay;
-    const lenSq = dx * dx + dy * dy;
-    if (lenSq <= 1e-12) return Math.hypot(px - ax, py - ay);
-    const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
-    const qx = ax + dx * t, qy = ay + dy * t;
-    return Math.hypot(px - qx, py - qy);
-}
-
-function compactMeshByIndex(mesh) {
-    const oldPositions = mesh.positions;
-    const oldUVs = mesh.uvs;
-    const oldIndex = mesh.index;
-    const oldVertexCount = oldPositions.length / 3;
-    const remap = new Int32Array(oldVertexCount);
-    remap.fill(-1);
-    let vertexCount = 0;
-    for (let i = 0; i < oldIndex.length; i++) {
-        const oldVertex = oldIndex[i];
-        if (remap[oldVertex] < 0) remap[oldVertex] = vertexCount++;
-    }
-    const positions = new Float32Array(vertexCount * 3);
-    const uvs = new Float32Array(vertexCount * 2);
-    for (let oldVertex = 0; oldVertex < oldVertexCount; oldVertex++) {
-        const newVertex = remap[oldVertex];
-        if (newVertex < 0) continue;
-        positions.set(oldPositions.subarray(oldVertex * 3, oldVertex * 3 + 3), newVertex * 3);
-        uvs.set(oldUVs.subarray(oldVertex * 2, oldVertex * 2 + 2), newVertex * 2);
-    }
-    const index = new Uint32Array(oldIndex.length);
-    for (let i = 0; i < oldIndex.length; i++) index[i] = remap[oldIndex[i]];
-    mesh.positions = positions;
-    mesh.uvs = uvs;
-    mesh.index = index;
 }
 
 function computeVertexNormals(positions, index) {

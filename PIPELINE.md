@@ -1,120 +1,79 @@
 # 処理パイプライン解説（PIPELINE.md）
 
-2026-07-05 時点。「画像を読み込んで MoGe-2 推論を行い、depth / world position / mesh /
+2026-12-26 時点。「画像を読み込んで MoGe-3 / MoGe-2 推論を行い、depth / world position / mesh /
 backfill を作る」までに何が行われているかを、段階ごとに**何を入力し、何を変更し、
 何を変更しないか**で整理する。
 
-画像を読み込む/Recompute するたびに、下の 1→10 が毎回この順で実行される。
+画像を読み込む/Recompute するたびに、下の 1→8 が毎回この順で実行される。
 推論 0 だけは画像・モデル・`num_tokens` が変わったときのみ実行される。
 
 ---
 
-## 0. 推論（js/inference.js）
+## 0. 推論（js/inference.js、js/moge3.js）
 
 - 入力: 元画像
-- MoGe-2 が **point map（各画素の3D位置の素）/ 法線 / mask（空・不確実領域=0）/
-  metric scale** を出力する
-- 解像度は `num_tokens` と画像アスペクト比から決まるモデル解像度
-- ここではまだ入力画像解像度ではない
+- 縮小はアンチエイリアス付きバイキュービック（公式と同じ。canvas の縮小は細い輪郭を落とす）
+- 出力: **point map（各画素の3D位置の素）/ 法線 / mask（空・不確実領域=0）/ metric scale**。
+  解像度は1トークン 16px（`num_tokens` と画像の縦横比で決まる「モデル解像度」）。
+  どのモデルでも出力の形は同じで、1 以降はモデルを区別しない
+- **MoGe-3**（WebGPU のみ。使える環境での既定）: 2つのグラフを使う
+  1. 本体が `(x/z, y/z, log z)` の粗い点マップを出す
+  2. 点マップを `log z` 1あたり256段のボクセルにし、疎な 3D U-Net（リファイナ）が `log z` の
+     補正量を出す。これを3回繰り返す。輪郭のランプが細くなり、面の縞状のゆがみが減る
+  - リファイナは隣接ボクセルの表を入力に取る。表は毎回 `js/moge3.js` が作る。1画素1ボクセルの
+    高さ場なので、列ごとに z で並べて隣の列と突き合わせるだけで済む（ハッシュ不要）
+  - 入力はトークン格子ちょうどの画像と、元画像の縦横比。縦横比は後段の focal 復元にも使う
+- **MoGe-2**: 縦横比を保った画像を渡す（トークン格子の倍数に丸めると、比が最大数%ずれて形がゆがむ）
 
-## 1. MoGe 後処理 = metric depth と camera-space points を作る（js/moge_post.js `process`）
+## 1. MoGe 後処理 = metric depth（js/moge_post.js `process`）
 
-- point map からカメラの focal / shift を復元する
-- 各画素の **metric depth** と **カメラ空間の3D点（points）** を作る
-- ここで「1画素 = 1つの深度 = 1つの3D点」が確定する
-- 3D点は必ずそのピクセルのレイ（視線）上にある。以後の段階で depth を変える場合も、
-  点は同じレイ上を前後に動くだけで、画面上の位置はズレない
+- point map からカメラの focal / shift を復元し、各画素の **metric depth** と mask を作る
+- 以後の段階は depth だけを変える。3D点は最後に `projectPoints` で画素のレイ上に置くので、
+  画面上の位置はズレない
 
-## 2. DepthUpsampler = depth 高解像度化（js/depth_upsample.js）
+## 2. DepthModes = 高解像度化と縁の処理（js/depth_modes.js）
 
-- 入力: MoGe 後処理後の metric depth / mask / points / normal / intrinsics と元画像
-- 出力解像度: 入力画像のアスペクト比に合わせ、長辺最大 `2048px`
-- まず `Initial Depth Resize` で低解像度 depth を high-res depth へ拡大する
-  - `Bilinear`: なめらかだが境界も丸まりやすい
-  - `Nearest`: 段差を硬く残しやすい
-- WebGPU が使える場合、RGB をガイドにした Joint Bilateral Filter を WGSL compute shader で実行する
-  - `JBU Radius`: 周辺探索半径
-  - `Sigma Space`: 距離による重み
-  - `Sigma Color`: RGB差による重み
-  - `Sigma Depth`: depth差（メートル）による重み
-- WebGPU が使えない場合は UI に fallback を明示し、initial resize の結果を使う
-- depth は計算中ずっと float32 メートル単位。表示用正規化や8bit化はしない
-- high-res depth から camera-space points を再投影し、以後の処理はこの high-res グリッドで進む
-- `Initial Depth (EXR)` は WebGPU filter 前の high-res depth、`Depth (EXR)` は後段処理後の最終 depth
+縁の画素の depth は手前と奥が混ざった値で、どちらの面でもない。これを平均も補間もせず、
+**候補の面から1つだけ選ぶ**。考え方は [MDA](https://arxiv.org/abs/2606.02552) の「深度を複数の仮説で
+持ち、1つを選ぶ」に基づく（MDA の重みは使わない。仮説は周囲の面から作る）。
+旧構成の JBU / EdgeSnap / SkyMaskColorFill はこの1段に置き換えた。
 
-## 3. mask の適用（js/moge_post.js `cleanDepthMask`）
+1. **仮説作り（モデル解像度）**: 半径 `5px` の窓が1枚の平面で説明できる画素は縁ではない。
+   説明できない画素、または空との境界は縁とし、窓内の depth 分布から最大5つの仮説を作る
+   - 台地（安定した面）を重い順に2つまで / 最も手前の値 / 最も奥の値 / 空
+   - 各仮説は disparity（1/z）平面と平均色を持つ。3D の平面は画面座標に対し disparity が
+     アフィンなので、斜めの面でも階段にならない
+2. **デコード（出力解像度。長辺最大 `2048px`、High-Res Depth OFF ならモデル解像度）**
+   - 縁以外: disparity の2次 B スプライン補間（平面は平面のまま）
+   - 縁: 「元の depth への近さ + 画素色の近さ」が最良の仮説を1つ選び、その平面を評価する
+- Edge Threshold `1.000`（Off）では仮説を作らず、補間だけ行う
+- Apply Mask OFF では mask を無視し、空もモデルの depth のまま扱う
 
-- **エッジの削除はここではしない**（`rtol=1` 固定で呼ぶ。削除は EdgeSnap に置き換え済み）
-- やることは「無効 depth（非finite / z≤0）を無効にする」+ UI の Sky / Masked Area に応じて
-  「mask=0 の画素（空など）を無効にする」だけ
-- 出力: 有効/無効の二値マスク
+## 3. Sky Backdrop（js/moge_post.js `fillBackdrop`、Sky モードのみ）
 
-## 4. Sky Backdrop（js/moge_post.js `fillBackdrop`、Sky モードのみ）
+- 2 で空・無効になった画素を **max(有効画素の最大 depth × 2, 100m) の一定Z平面**に置き、
+  全画素を有効にする
 
-- 手順3で無効になった画素（空など）を、
-  **max(有効画素の最大 depth × 2, 100m) の一定Z平面**として同じレイ上に置き直す
-- 変更するもの: その画素の depth と points（=幾何のみ）
-- 変更しないもの: 色・UV
-- これで Sky モードでは全画素が有効になる
-- ただし、Sky Backdrop 前の mask は後段の SkyMaskColorFill 用に保持する
+## 4. ColorPatch = テクスチャの混色帯の塗り直し（js/colorpatch.js）
 
-## 5. SkyMaskColorFill = 空mask内周の色補正（js/skymask_colorfill.js、Sky モードのみ）
-
-- 入力: Sky Backdrop 前の mask と元画像
-- 対象: mask 領域の内周 `4px` だけ
-  - mask を `4px` 収縮する
-  - `元mask - 収縮後mask` のリングだけを書き換える
-- 色は収縮後mask側、つまり空maskの少し内側の色から fill する
-- mask 外の非空画素は読まない・書き換えない
-- 内周4pxより奥の空色も書き換えない
-- 目的: mask境界に混入した建物・黒・手前色を、空側の色で置き換えて Sky Backdrop / Backfill の色種汚染を減らす
-- 変更するもの: **表示/backfill 用テクスチャ画像の一部の色だけ**
-- 変更しないもの: 元画像、depth、points、mask、UV、メッシュ
-
-## 6. EdgeSnap = 深度の中間値の除去（js/edgesnap.js）
-
-- エッジ検出: 横/縦の隣接画素ペアを比較し、相対 depth 段差が **Edge Threshold** を超える場所
-- 既定値:
-  - `Edge Threshold`: `0.050`
-  - `Snap Width`: `8`
-- 窓検出（追加）: 各ステップが Edge Threshold 未満でも、半径 `3px` の窓内に「自分より `12%`
-  以上手前」と「`12%` 以上奥」の画素が両方あれば marked にする。隣接対では拾えない「数px
-  で大きく変化するランプ」（fg/bg 境界のボケ）を検出し、主メッシュで奥へ長く伸びる薄板を防ぐ。
-  台地は片側しか差が無いので拾わず、総変化の小さい連続斜面も拾わない
-- 検出された両側画素を「marked edge pixels」とし、安定した非marked近傍から depth を伝播する
-- 各 marked pixel は、元の depth と対数距離が最も近い near/far 側の台地 depth へ吸着する
-  - 例: `2 2 3 4 5 5 → 2 2 2 5 5 5`
-- `Snap Width` は「ぼけ幅そのもの」ではなく、安定した台地 depth を marked pixels へ伝播する最大パス数
-- 上限を超えて残った marked pixel は元 depth のまま残る（削除しない）
-- 変更するもの: depth と points（レイ上の前後移動のみ）
-- 変更しないもの: UV・テクスチャ・画素の有効/無効
-
-## 7. ColorPatch = テクスチャの混色帯の塗り直し（js/colorpatch.js）
-
-- 写真のエッジ部分のテクスチャには手前と奥の**混ざった色**（ボケ・アンチエイリアス）が写っている
-- これをエッジ帯だけ**元画像解像度で**塗り直す
-- 入力画像は、Sky モードでは手順5の SkyMaskColorFill 済み画像、通常は元画像
-- 帯の各画素は「自分と同じ depth 側（差10%以内）の帯の外の画素」から色をもらう
-  - 手前の帯は手前の色だけ
-  - 奥の帯は奥の色だけ
-  - 色がシームを越えない
-- 同じ側に届かない画素は元の色のまま残す
+- 写真のエッジ部分のテクスチャには手前と奥の**混ざった色**が写っている
+- depth 段差の両側 `max(3, 長辺/600)` px だけを**元画像解像度で**塗り直す。空との境界も同じ扱い
+- 帯の各画素は「自分と同じ depth 側（差10%以内）の帯の外の画素」から色をもらう。
+  色がシームを越えない。届かない画素は元の色のまま
 - 変更するもの: **表示/backfill 用テクスチャ画像のエッジ帯の色だけ**
-- 変更しないもの: 元画像、UV、depth、points、メッシュ
 
-## 8. World Position 化（js/worldpos.js）
+## 5. World Position 化（js/worldpos.js）
 
 - camera-space points を X,Y 反転して Y-up の world position へ変換する
 - 無効画素（Apply Mask ON などで残る mask 除去）は NaN になる
 - Sky モードでは Sky Backdrop により基本的に全画素が有効
 
-## 9. メッシュ生成 + シーム分割（js/viewer.js `createMesh` / `splitDiscontinuousFaces`）
+## 6. メッシュ生成 + シーム分割（js/viewer.js `createMesh` / `splitDiscontinuousFaces`）
 
 - world position のグリッドに 1画素=1頂点 のメッシュを張る
 - geometry は最大 `2048×2048` に制限される
 - UV は全頂点「元画像のその画素の位置」のまま
-  - EdgeSnap の吸着元へ UV を丸ごと差し替える方式は、モデル解像度粒度のブロック/スジが出たため廃止
-  - 色の問題は手順5/7のテクスチャ側補正で扱う
+  - 色の問題は手順4のテクスチャ側補正で扱う
 - depth 段差が `0.10`（固定）を超えるセルは面を削除せず near / far の2枚に分割する
   - 手前プレートと奥プレートがそれぞれ相手側へ**1セルずつ延長**し合う
   - 正面からは隙間ゼロ、覗くと切り離されている
@@ -127,7 +86,7 @@ backfill を作る」までに何が行われているかを、段階ごとに**
   三重点カットや NaN で切り離された小さい/細いポリ（フリンジのちぎれ等）を消す。除去面は
   透明になり再充填しない。巨大な連結面（本体）は残る
 
-## 10. Backfill = 遮蔽穴の裏打ちレイヤー（js/backfill.js）
+## 7. Backfill = 遮蔽穴の裏打ちレイヤー（js/backfill.js）
 
 - シームの**奥側**エッジを種に、深度を奥へ伸長した第2レイヤー（別メッシュ）を作る
 - 覗き込んだとき、手前プレートの裏に背景側の補完面が見えるようにする
@@ -147,7 +106,7 @@ backfill を作る」までに何が行われているかを、段階ごとに**
   - 穴（1b）の種は「最寄り帯（=前景）より jumpTol 以上奥」を全部取る。前景だけ除外する
     ので手前へ突き出さず、複数の背景面がそれぞれ延長される
 - **種の深度・色はロバスト化してから延長ターゲットにする（1e）。** エッジ直上の種は前景と
-  の混色や EdgeSnap で吸着し切れなかった中間段差（台地より手前に突出した薄い帯）を含む。
+  の混色や、台地より手前に突出した薄い帯を含むことがある。
   各種の近傍窓で far 側の台地 disparity を推定し、その台地帯（前景・突出画素は大 disparity
   として自動除外）の深度中央値・色中央値に置き換える。これで「手前へ急に伸びる」挙動と、
   高周波エッジ由来の色の縞を抑える。近くに台地が無い孤立背景は元の値を保つ
@@ -174,9 +133,12 @@ backfill を作る」までに何が行われているかを、段階ごとに**
 - 生成 depth は同一ラベル内の平滑化中に `Backfill Front Clamp` / `Backfill Far Clamp` で制限する。
   既定では front clamp `1.00x` により割り当てエッジより手前へ出さず、far clamp `4.0x` により
   割り当てエッジ深度の4倍より奥へ飛ばない
-- 色は手順5/7で補正済みの表示/backfill 用画像をモデル解像度に縮小した基準色を、割り当て済み
+- 色は手順4で補正済みの表示/backfill 用画像をモデル解像度に縮小した基準色を、割り当て済み
   ラベルに沿って伝播し、間隔を 16,8,4,2,1 と変える à-trous 平滑化で徐々に拡散させて延長方向の
   縞を緩和する（同一ラベル内のみ）
+- **質感の補完（5b）。** 拡散した色はのっぺりするため、背景側の細かい質感（色 − 長辺/300 px の
+  ぼかし）を種のエッジで折り返して重ねる。折り返し先が同じ背景面の上にない場合や、局所
+  コントラストが高い場合（質感ではなく別の物が写っている）は使わない
 - 主メッシュには一切手を加えない
 - backfill メッシュ生成（js/viewer.js）の面カットは**視差(disparity)差**で判定する。面の
   `(1/z_near - 1/z_far)` がしきい値を超えたら切る。目的が「視差で背面が見えることの緩和」で、
@@ -187,21 +149,25 @@ backfill を作る」までに何が行われているかを、段階ごとに**
 - 視差カット後、Small Component Faces 未満の孤立連結成分を除去する（`removeSmallFaceComponents`、主メッシュと共通、既定 `64`）。
   カットで切り離された細い fill 片（面張りの元）を消す
 
+## 8. ポリゴン削減（js/reduce_worker.js、Reduce Polygons ON のみ）
+
+- 表示用メッシュを Web Worker で meshoptimizer により削減する。境界は事前に平滑化し、近景の
+  境界頂点は固定する
+- 境界だけの三角形や細い三角形も消さない。細い柱や輪郭そのものがそういう三角形になるため
+
 ---
 
 ## 早見表: どの段階が何を変更するか
 
-| 段階 | depth / points | mask | UV | テクスチャ画素 | 面（メッシュ） |
+| 段階 | depth | mask | UV | テクスチャ画素 | 面（メッシュ） |
 |---|---|---|---|---|---|
-| 2. DepthUpsampler | high-res depthへ拡大・points再投影 | high-resへ拡大 | - | - | - |
-| 3. mask 適用 | 無効化のみ | 二値化/適用 | - | - | - |
-| 4. Sky Backdrop | 空画素を最奥平面へ | 全画素有効へ | - | - | - |
-| 5. SkyMaskColorFill | - | - | - | 空mask内周4pxのみ補正 | - |
-| 6. EdgeSnap | marked edge pixelsを台地へ吸着 | - | **変更しない** | **変更しない** | - |
-| 7. ColorPatch | **変更しない** | - | **変更しない** | エッジ帯のみ補正 | - |
-| 8. WorldPos | 座標系変換 | - | - | - | - |
-| 9. シーム分割 | - | - | 複製頂点のみプレート側をコピー | - | 段差セルを2枚に分割 |
-| 10. Backfill | 第2レイヤーのみ生成 | 第2レイヤー用 | - | 第2レイヤー用に生成 | 第2レイヤーのみ |
+| 2. DepthModes | 高解像度化・縁は1つの面を選択 | 高解像度化・空の輪郭を決定 | - | - | - |
+| 3. Sky Backdrop | 空画素を最奥平面へ | 全画素有効へ | - | - | - |
+| 4. ColorPatch | - | - | - | エッジ帯のみ補正 | - |
+| 5. WorldPos | 座標系変換 | - | - | - | - |
+| 6. シーム分割 | - | - | 複製頂点のみプレート側をコピー | - | 段差セルを2枚に分割 |
+| 7. Backfill | 第2レイヤーのみ生成 | 第2レイヤー用 | - | 第2レイヤー用に生成 | 第2レイヤーのみ |
+| 8. ポリゴン削減 | - | - | 残った頂点は維持 | - | 面数を削減 |
 
 ## UI パラメータと対応段階
 
@@ -209,16 +175,13 @@ backfill を作る」までに何が行われているかを、段階ごとに**
 |---|---|
 | Model / Quality (`num_tokens`) | 0 |
 | High-Res Depth | 2 |
-| Initial Depth Resize | 2（内部既定値。UI 非表示） |
-| JBU Radius / Sigma Space / Sigma Color / Sigma Depth | 2（内部既定値。UI 非表示） |
-| Treat 0 depth as invalid / Invalid Depth Value | 2（内部既定値。UI 非表示） |
-| Edge Threshold | 6（`1.000`=Off で 6/7 と 9 の depth seam split を無効化） |
-| Snap Width | 6（吸着の伝播上限。超えた分は元 depth のまま） |
-| Small Component Faces | 9, 10 |
-| Sky / Masked Area | 3, 4, 5 |
-| Fill Occlusion / Fill Margin | 10 |
-| Backfill Parallax Cut | 10（backfill メッシュの視差カットのみ。backfill 生成は再計算しない） |
-| Backfill Front Clamp / Far Clamp / Hole Preclaim / Far Priority | 10（backfill 生成深度・割り当ての調整。backfill のみ再生成） |
+| Edge Threshold | 2（`1.000`=Off で 2 の縁処理、4、6 のシーム分割を無効化） |
+| Sky / Masked Area | 2, 3 |
+| Small Component Faces | 6, 7 |
+| Fill Occlusion / Fill Margin | 7 |
+| Backfill Parallax Cut | 7（backfill メッシュの視差カットのみ。backfill 生成は再計算しない） |
+| Backfill Front Clamp / Far Clamp / Hole Preclaim / Far Priority | 7（backfill 生成深度・割り当ての調整。backfill のみ再生成） |
+| Reduce Polygons | 8 |
 
 固定しきい値 / UI既定値:
 
@@ -233,4 +196,3 @@ backfill を作る」までに何が行われているかを、段階ごとに**
 - backfill 平面フィット: 支持帯 `24px` / 支持点上限 `600` / 評価クランプ帯 ラベル範囲 `±50%`
 - backfill ブリッジ統合: 相互予測誤差 `0.15` 未満 / 合同フィット残差 `0.08` 以下
 - ColorPatch 帯・側判定: relative depth jump `0.10`
-- SkyMaskColorFill 内周幅: `4px`

@@ -25,13 +25,14 @@
                 <p class="drop-lang">
                     Drop an image or paste from the clipboard (Ctrl+V).<br>
                     <span class="drop-formats">JPG / PNG / WebP / AVIF / GIF / BMP</span><br>
-                    Estimates depth with MoGe-2 and shows a world-position mesh.
+                    Estimates depth with MoGe-3 / MoGe-2 and shows a world-position mesh.
                 </p>
                 <p class="drop-lang">
                     画像をドロップ、またはクリップボードから貼り付け（Ctrl+V）。<br>
                     <span class="drop-formats">JPG / PNG / WebP / AVIF / GIF / BMP</span><br>
-                    MoGe-2 で深度を推定し、ワールド座標メッシュとして表示します。
+                    MoGe-3 / MoGe-2 で深度を推定し、ワールド座標メッシュとして表示します。
                 </p>
+                <p class="drop-lang">For non-commercial use only (model weights: CC BY-NC-SA 4.0) / 非商用利用のみ</p>
                 <p class="drop-hint">Click here to select a file / クリックしてファイルを選択</p>
             </div>
         </div>
@@ -96,11 +97,12 @@
                     <button id="loadAnother">Another Image</button>
                 </div>
                 <div class="control-group">
-                    <label>Model <span class="help-tip" tabindex="0" role="note" data-tooltip="Selects the MoGe-2 model. ViT-S uses the least memory; ViT-L provides the highest quality but requires substantially more GPU and system memory." aria-label="Model help">?</span></label>
+                    <label>Model <span class="help-tip" tabindex="0" role="note" data-tooltip="MoGe-3 gives the sharpest outlines and flattest surfaces, but needs WebGPU and several GB of GPU and system memory. Use MoGe-2 ViT-B or ViT-S on lighter machines. All model weights are licensed for non-commercial use only (CC BY-NC-SA 4.0)." aria-label="Model help">?</span></label>
                     <select id="modelSelect">
-                        <option value="vits">ViT-S (Smallest / Fastest / ~150 MB)</option>
-                        <option value="vitb" selected>ViT-B (Balanced / ~400 MB)</option>
-                        <option value="vitl">ViT-L (Highest Quality / ~1.32 GB / WebGPU)</option>
+                        <option value="moge3">MoGe-3 ViT-L (Best Edges &amp; Detail / ~1.5 GB / WebGPU)</option>
+                        <option value="vitl">MoGe-2 ViT-L (~1.3 GB / WebGPU)</option>
+                        <option value="vitb" selected>MoGe-2 ViT-B (Balanced / ~420 MB)</option>
+                        <option value="vits">MoGe-2 ViT-S (Fastest / ~140 MB)</option>
                     </select>
                 </div>
                 <div class="control-group">
@@ -118,65 +120,19 @@
                             <input type="checkbox" id="depthUpsampleEnable" checked>
                             High-Res Depth
                         </label>
-                        <span class="help-tip" tabindex="0" role="note" data-tooltip="Upsamples metric depth to the input image aspect ratio, capped at 2048 px on the long edge. Advanced parameters use internal defaults." aria-label="High-Res Depth help">?</span>
+                        <span class="help-tip" tabindex="0" role="note" data-tooltip="Refines depth to the input image resolution, capped at 2048 px on the long edge. Object outlines follow the image colors." aria-label="High-Res Depth help">?</span>
                     </div>
-                    <div id="depthUpsampleStatus" class="control-status">Depth upsampling: pending</div>
-                </div>
-                <div class="control-group hidden-control">
-                    <label>Initial Depth Resize</label>
-                    <select id="depthInitialMode">
-                        <option value="bilinear" selected>Bilinear</option>
-                        <option value="nearest">Nearest</option>
-                    </select>
-                </div>
-                <div class="control-group hidden-control">
-                    <label>JBU Radius (px): <span id="depthUpsampleRadiusValue">3</span></label>
-                    <div class="slider-container">
-                        <input type="range" id="depthUpsampleRadius" min="1" max="8" step="1" value="3">
-                    </div>
-                </div>
-                <div class="control-group hidden-control">
-                    <label>Sigma Space: <span id="depthSigmaSpaceValue">2.0</span></label>
-                    <div class="slider-container">
-                        <input type="range" id="depthSigmaSpace" min="0.5" max="8.0" step="0.5" value="2.0">
-                    </div>
-                </div>
-                <div class="control-group hidden-control">
-                    <label>Sigma Color: <span id="depthSigmaColorValue">0.080</span></label>
-                    <div class="slider-container">
-                        <input type="range" id="depthSigmaColor" min="0.005" max="0.300" step="0.005" value="0.080">
-                    </div>
-                </div>
-                <div class="control-group hidden-control">
-                    <label>Sigma Depth (m): <span id="depthSigmaDepthValue">0.15</span></label>
-                    <div class="slider-container">
-                        <input type="range" id="depthSigmaDepth" min="0.01" max="1.00" step="0.01" value="0.15">
-                    </div>
-                </div>
-                <div class="control-group hidden-control">
-                    <label class="chk">
-                        <input type="checkbox" id="depthTreatZeroInvalid" checked>
-                        Treat 0 depth as invalid
-                    </label>
-                    <label>Invalid Depth Value</label>
-                    <input type="number" id="depthInvalidValue" value="-1" step="0.1">
+                    <div id="depthUpsampleStatus" class="control-status">Depth: pending</div>
                 </div>
                 <div class="control-group">
-                    <label>Edge Threshold: <span id="edgeThresholdValue">0.050</span> <span class="help-tip" tabindex="0" role="note" data-tooltip="Relative depth jump threshold for EdgeSnap detection." aria-label="Edge Threshold help">?</span></label>
+                    <label>Edge Threshold: <span id="edgeThresholdValue">0.050</span> <span class="help-tip" tabindex="0" role="note" data-tooltip="How large a relative depth change counts as an edge." aria-label="Edge Threshold help">?</span></label>
                     <div class="slider-container">
                         <input type="range" id="edgeThreshold" min="0.0001" max="1.000" step="0.0001" value="0.050">
                     </div>
-                    <div class="control-help">Compares horizontal/vertical neighbor pairs. If their relative depth jump is above this value, both pixels are marked for snapping. Smaller values mark more edges. Set 1.000 to disable EdgeSnap and mesh seam splitting.</div>
+                    <div class="control-help">Edge pixels are assigned to one surface (near, far, or sky) instead of a blend. Smaller values treat more places as edges. Set 1.000 to disable edge handling and mesh seam splitting.</div>
                 </div>
                 <div class="control-group">
-                    <label>Snap Width (px): <span id="snapWidthValue">8</span> <span class="help-tip" tabindex="0" role="note" data-tooltip="Maximum EdgeSnap propagation passes from stable depth areas." aria-label="Snap Width help">?</span></label>
-                    <div class="slider-container">
-                        <input type="range" id="snapWidth" min="1" max="32" step="1" value="8">
-                    </div>
-                    <div class="control-help">Each pass lets a stable near/far depth area claim adjacent marked edge pixels. Higher values can clean thicker detected ramps; pixels not reached within this limit keep their original depth.</div>
-                </div>
-                <div class="control-group">
-                    <label>Sky / Masked Area <span class="help-tip" tabindex="0" role="note" data-tooltip="MoGe-2 marks sky and uncertain regions as invalid. Sky Backdrop keeps those pixels and places them on a flat plane far behind the scene (2x the deepest valid point, at least 100m). Apply Mask OFF trusts the model's raw depth there instead. Apply Mask ON removes those regions, leaving holes." aria-label="Sky / Masked Area help">?</span></label>
+                    <label>Sky / Masked Area <span class="help-tip" tabindex="0" role="note" data-tooltip="The model marks sky and uncertain regions as invalid. Sky Backdrop keeps those pixels and places them on a flat plane far behind the scene (2x the deepest valid point, at least 100m). Apply Mask OFF trusts the model's raw depth there instead. Apply Mask ON removes those regions, leaving holes." aria-label="Sky / Masked Area help">?</span></label>
                     <select id="maskMode">
                         <option value="sky" selected>Sky Backdrop — keep sky as a far plane</option>
                         <option value="off">Apply Mask OFF — keep model depth as-is</option>
@@ -250,7 +206,7 @@
                     <div class="dl-title">Downloads</div>
                     <button id="dlImage" disabled>Original</button>
                     <button id="dlDepth" disabled>Depth (EXR)</button>
-                    <button id="dlDepthInitial" disabled>Initial Depth (EXR)</button>
+                    <button id="dlDepthInitial" disabled>Model Depth (EXR)</button>
                     <button id="dlNormal" disabled>Normal Map (PNG)</button>
                     <button id="dlWorldPos" disabled>Aligned WorldPos (EXR)</button>
                     <button id="dlBackfillWP" disabled>Backfill WorldPos (EXR)</button>
@@ -302,29 +258,33 @@
         <input type="file" id="fileInput" accept="image/*,.jpg,.jpeg,.png,.webp,.avif,.gif,.bmp" />
     </div>
 
-    <!-- Three.js and dependencies -->
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/exporters/GLTFExporter.js"></script>
+    <!-- three.js (ES modules, loaded by js/viewer.js) -->
+    <script type="importmap">
+    {
+        "imports": {
+            "three": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.module.js",
+            "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.188.0/examples/jsm/"
+        }
+    }
+    </script>
 
     <!-- onnxruntime-web -->
-    <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.webgpu.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.webgpu.min.js"></script>
 
     <!-- App modules -->
     <script src="js/exr.js?v=20260620-13"></script>
-    <script src="js/moge_post.js?v=20260705-2"></script>
-    <script src="js/depth_upsample.js?v=20260705-1"></script>
-    <script src="js/edgesnap.js?v=20260705-2"></script>
-    <script src="js/skymask_colorfill.js?v=20260705-1"></script>
-    <script src="js/colorpatch.js?v=20260705-2"></script>
+    <script src="js/moge_post.js?v=20261226-1"></script>
+    <script src="js/depth_modes.js?v=20261226-1"></script>
+    <script src="js/colorpatch.js?v=20261226-1"></script>
     <script src="js/worldpos.js?v=20260620-13"></script>
-    <script src="js/normalmap.js?v=20260620-13"></script>
-    <script src="js/backfill.js?v=20260709-1"></script>
+    <script src="js/normalmap.js?v=20261226-1"></script>
+    <script src="js/backfill.js?v=20261226-1"></script>
     <script src="js/fillb.js?v=20260708-2"></script>
-    <script src="js/viewer.js?v=20260709-8"></script>
-    <script src="js/inference.js?v=20260620-13"></script>
+    <script type="module" src="js/viewer.js?v=20261226-1"></script>
+    <script src="js/moge3.js?v=20261226-1"></script>
+    <script src="js/inference.js?v=20261226-1"></script>
     <script src="js/download.js?v=20260705-1"></script>
-    <script src="js/main.js?v=20260712-2"></script>
+    <script src="js/main.js?v=20261226-1"></script>
     <div id="orbit-cursor-tooltip">Click to set orbit center</div>
 </body>
 </html>

@@ -12,13 +12,13 @@
     let currentBackfill = null;    // 遮蔽穴インペイントの第2レイヤー（Backfill.generate）
     let currentFillB = null;       // 最奥バックドロップ層（FillB.generate）
     let currentPatchedImage = null; // エッジ混色帯をパッチした表示/backfill用画像（ColorPatch）
-    let currentDepthUpsampleDebug = null;
+    let currentModelDepth = null;  // モデル解像度の生 depth（確認用 EXR）
     let modelReady = false;
     let processingImage = false;
     let recomputingPost = false;
     let lastNumTokens = 1800;
     let currentModelKey = 'vitb';
-    const MODEL_STORAGE_KEY = 'image-to-mesh:model';
+    const MODEL_STORAGE_KEY = 'image-to-mesh:model-v2';
     const SUPPORTED_IMAGE_EXTENSIONS = new Set(['jpg', 'jpeg', 'png', 'webp', 'avif', 'gif', 'bmp']);
 
     const $ = (id) => document.getElementById(id);
@@ -186,49 +186,15 @@
             // 'remove': mask 領域を除去する（穴になる）
             maskMode: $('maskMode').value,
             edgeThreshold: parseFloat($('edgeThreshold').value),
-            snapWidth: parseInt($('snapWidth').value, 10),
+            highRes: $('depthUpsampleEnable').checked,
             smallComponentMinFaces: getSmallComponentMinFaces()
         };
     }
 
-    function getDepthUpsampleOpts() {
-        return {
-            enabled: $('depthUpsampleEnable').checked,
-            initialMode: $('depthInitialMode').value,
-            radius: parseInt($('depthUpsampleRadius').value, 10),
-            sigmaSpace: parseFloat($('depthSigmaSpace').value),
-            sigmaColor: parseFloat($('depthSigmaColor').value),
-            sigmaDepthMeters: parseFloat($('depthSigmaDepth').value),
-            treatZeroAsInvalid: $('depthTreatZeroInvalid').checked,
-            invalidDepthValue: parseFloat($('depthInvalidValue').value),
-            maxLongEdge: 2048
-        };
-    }
-
-    function updateDepthUpsampleStatus(info) {
-        const status = $('depthUpsampleStatus');
-        if (!status) return;
-        status.classList.remove('warning');
-        status.removeAttribute('title');
-        if (!info || !info.enabled) {
-            status.textContent = 'Depth upsampling: off';
-            return;
-        }
-        const sizeText = `${info.sourceWidth}x${info.sourceHeight} -> ${info.width}x${info.height}`;
-        if (info.provider === 'webgpu') {
-            status.textContent = `Depth: ${sizeText} (WebGPU)`;
-            return;
-        }
-        status.classList.add('warning');
-        status.textContent = `Depth: ${sizeText} (WebGPU unavailable - using initial resize fallback)`;
-        if (info.warning) status.title = info.warning;
-    }
-
-    function updateDepthUpsampleLabels() {
-        $('depthUpsampleRadiusValue').textContent = $('depthUpsampleRadius').value;
-        $('depthSigmaSpaceValue').textContent = Number($('depthSigmaSpace').value).toFixed(1);
-        $('depthSigmaColorValue').textContent = Number($('depthSigmaColor').value).toFixed(3);
-        $('depthSigmaDepthValue').textContent = Number($('depthSigmaDepth').value).toFixed(2);
+    function updateDepthStatus(source, result) {
+        $('depthUpsampleStatus').textContent = source.width === result.width && source.height === result.height
+            ? `Depth: ${result.width}x${result.height}`
+            : `Depth: ${source.width}x${source.height} -> ${result.width}x${result.height}`;
     }
 
     // 後処理 → WP → ビューア反映（推論はやり直さない、軽量）
@@ -241,65 +207,23 @@
         recomputingPost = true;
         try {
             if (showProgress) showLoading(true, 'Recomputing high-resolution depth...');
-            setProgress('Depth: preparing post-process', 'Cleaning mask and preparing depth buffers');
-            // metric scale 適用は常時。mask 適用は表示側 opts。
-            const basePost = MogePost.process(currentMoge, { useMetric: true });
-            setProgress('Depth: upsampling', 'Refining metric depth before mesh generation');
-            currentPost = await DepthUpsampler.process(basePost, currentImageData, getDepthUpsampleOpts());
-            currentDepthUpsampleDebug = currentPost.debug || null;
-            updateDepthUpsampleStatus(currentPost.upsampleInfo);
             const opts = getOpts();
-            setProgress('Depth: cleaning edges', `Mask ${opts.maskMode}, threshold ${opts.edgeThreshold.toFixed(4)}`);
-            // エッジ画素の削除は EdgeSnap（スナップ+シーム分割）に置き換えたため、
-            // cleanDepthMask は無効深度と mask の処理のみに使う（rtol=1 で削除Off）。
-            // maskMode 'sky'/'remove' は mask を適用して実ジオメトリを確定し、
-            // 'sky' はその後、除去された画素を最奥の書き割りで埋め戻す。
-            let cleanedMask = MogePost.cleanDepthMask(
-                currentPost.depth,
-                currentPost.mask,
-                currentPost.width,
-                currentPost.height,
-                1,
-                opts.maskMode !== 'off'
+            setProgress('Depth: refining', 'Upsampling and choosing one surface per edge pixel');
+            const basePost = MogePost.process(currentMoge, { useMetric: true });
+            currentModelDepth = { data: basePost.depth, width: basePost.width, height: basePost.height };
+            currentPost = DepthModes.process(basePost, currentImageData, {
+                highRes: opts.highRes,
+                maxLongEdge: 2048,
+                edgeTol: opts.edgeThreshold,
+                useMask: opts.maskMode !== 'off'
+            });
+            updateDepthStatus(basePost, currentPost);
+            // 'sky' は空を最奥の書き割りで埋め、'remove' は穴のまま残す
+            if (opts.maskMode === 'sky') MogePost.fillBackdrop(currentPost.depth, currentPost.mask);
+            const cleanedMask = currentPost.mask;
+            currentPost.points = MogePost.projectPoints(
+                currentPost.depth, cleanedMask, currentPost.width, currentPost.height, currentPost.intrinsics
             );
-            let skyBackdropMask = null;
-            if (opts.maskMode === 'sky') {
-                setProgress('Depth: building sky backdrop', 'Filling sky or uncertain regions');
-                skyBackdropMask = new Uint8Array(cleanedMask);
-                const backdrop = MogePost.fillBackdrop(
-                    currentPost.depth,
-                    currentPost.points,
-                    cleanedMask,
-                    currentPost.intrinsics,
-                    currentPost.width,
-                    currentPost.height
-                );
-                if (backdrop) {
-                    currentPost.depth = backdrop.depth;
-                    currentPost.points = backdrop.points;
-                    cleanedMask = backdrop.validMask;
-                }
-            }
-            currentPost.cleanedMask = cleanedMask;
-            // 深度エッジのランプ画素を両側の台地へ吸着（中間値の除去）。
-            // uvSrcIndex（吸着元 index）は現在未使用（UV差し替えは廃止、
-            // docs/archive/PLAN_EDGE_COLOR_HISTORY.md。将来の色パッチ用に配線は残す）。
-            let uvSrcIndex = null;
-            if (opts.edgeThreshold < 1) {
-                setProgress('Depth: snapping edge ramps', `Snap width ${opts.snapWidth}px`);
-                const snap = EdgeSnap.process({
-                    depth: currentPost.depth,
-                    points: currentPost.points,
-                    validMask: cleanedMask,
-                    width: currentPost.width,
-                    height: currentPost.height
-                }, { rtol: opts.edgeThreshold, maxRampPx: opts.snapWidth });
-                if (snap) {
-                    currentPost.depth = snap.depth;
-                    currentPost.points = snap.points;
-                    uvSrcIndex = snap.uvSrcIndex;
-                }
-            }
             setProgress('World positions', `${currentPost.width} x ${currentPost.height}`);
             currentWP = WorldPos.fromCameraPoints(
                 currentPost.points,
@@ -310,7 +234,7 @@
             );
             setProgress('Normal map', 'Computing tangent-space normals');
             currentNormalMap = NormalMap.create(
-                currentPost.normal,
+                { data: basePost.normal, width: basePost.width, height: basePost.height },
                 currentPost.points,
                 currentPost.width,
                 currentPost.height,
@@ -320,29 +244,16 @@
             // UV は元のまま、混色帯だけを各側の台地色で埋めた画像を表示/backfill に使う。
             // Original ダウンロードは原本ファイルのまま。
             currentPatchedImage = null;
-            let colorSource = currentImageData;
-            if (skyBackdropMask) {
-                setProgress('Texture: filling masked color', 'Preparing display texture');
-                colorSource = SkyMaskColorFill.apply({
-                    image: colorSource,
-                    validMask: skyBackdropMask,
-                    width: currentPost.width,
-                    height: currentPost.height,
-                    radius: 4
-                }) || colorSource;
-            }
             if (opts.edgeThreshold < 1) {
                 setProgress('Texture: patching edge colors', 'Reducing color fringes around cut edges');
                 currentPatchedImage = ColorPatch.apply({
-                    image: colorSource,
+                    image: currentImageData,
                     depth: currentPost.depth,
                     validMask: cleanedMask,
-                    srcRoot: uvSrcIndex,
                     width: currentPost.width,
                     height: currentPost.height
                 });
             }
-            currentPatchedImage = currentPatchedImage || (colorSource !== currentImageData ? colorSource : null);
             const colorTex = colorTexFromImageData(currentPatchedImage || currentImageData);
             setProgress('Mesh: building viewer geometry', 'Creating main mesh and texture bindings');
             Viewer.setData(
@@ -354,7 +265,6 @@
                 currentPost.intrinsics,
                 {
                     disableDepthEdgeCleanup: opts.edgeThreshold >= 1,
-                    uvSrcIndex,
                     smallComponentMinFaces: opts.smallComponentMinFaces,
                     preserveCamera: !fromProcessImage
                 },
@@ -362,7 +272,7 @@
             );
             if (fromProcessImage) Viewer.startOrbitCenterHint();
             setDownloadEnabled(true);
-            $('dlDepthInitial').disabled = !currentDepthUpsampleDebug;
+            $('dlDepthInitial').disabled = !currentModelDepth;
             setProgress('Backfill: occlusion layer', $('fillOcclusion').checked ? 'Generating hidden background fill' : 'Skipped');
             updateBackfill();
             setProgress('Backfill: far backdrop', $('fillBackdropLayer').checked ? 'Generating far background layer' : 'Skipped');
@@ -461,7 +371,7 @@
         updateFillMarginLabel();
         if ($('fillOcclusion').checked) {
             const { depth, width, height } = currentPost;
-            const cleaned = currentPost.cleanedMask;
+            const cleaned = currentPost.mask;
             // 埋め対象 = ジオメトリが無い全画素（エッジ切断 + mask除去 + 無効深度）。
             // 種（奥側エッジ）からマージン内に届く範囲しか埋まらないため、空などの
             // 大きな除去領域は自然に対象外になる。
@@ -499,7 +409,7 @@
         if ($('fillBackdropLayer').checked) {
             currentFillB = FillB.generate({
                 depth: currentPost.depth,
-                validMask: currentPost.cleanedMask,
+                validMask: currentPost.mask,
                 intrinsics: currentPost.intrinsics,
                 color: currentPatchedImage || currentImageData,
                 width: currentPost.width,
@@ -516,6 +426,7 @@
             return;
         }
         processingImage = true;
+        $('modelSelect').disabled = true; // 推論中にセッションを破棄しない
         setDownloadEnabled(false);
         currentFile = file;
         currentBaseName = getImageBaseName(file);
@@ -547,13 +458,16 @@
                 modelReady = true;
             }
 
-            showLoading(true, 'Estimating depth with MoGe-2...');
-            setProgress('Depth: running MoGe-2 inference', `${currentImageData.width} x ${currentImageData.height}, tokens ${getNumTokens()}`);
+            const modelLabel = Inference.MODELS[currentModelKey].label;
+            showLoading(true, `Estimating depth with ${modelLabel}...`);
+            setProgress(`Depth: running ${modelLabel}`, `${currentImageData.width} x ${currentImageData.height}, tokens ${getNumTokens()}`);
             lastNumTokens = getNumTokens();
-            currentMoge = await Inference.run(currentImageData, lastNumTokens);
+            currentMoge = await Inference.run(currentImageData, lastNumTokens, (step, steps) => {
+                showLoading(true, `Refining depth (${step}/${steps})...`);
+            });
 
             showLoading(true, 'Computing high-resolution depth and world positions...');
-            setProgress('Depth: post-processing', 'Upsample, edge cleanup, world positions, normals');
+            setProgress('Depth: post-processing', 'Refine depth, world positions, normals');
             await recompute(false, true);
 
             const provider = Inference.getActiveProvider();
@@ -573,6 +487,7 @@
             alert('Processing failed:\n' + (e && e.message ? e.message : e));
         } finally {
             processingImage = false;
+            $('modelSelect').disabled = false;
             hideProcessingPreview();
         }
     }
@@ -715,11 +630,7 @@
         });
 
         // 推論パラメータ
-        $('modelSelect').addEventListener('change', (e) => {
-            currentModelKey = e.target.value;
-            Inference.setModel(currentModelKey);
-            modelReady = false; // 次回処理時に再ロード
-        });
+        $('modelSelect').addEventListener('change', (e) => selectModel(e.target.value));
         $('numTokens').addEventListener('input', (e) => { $('numTokensValue').textContent = e.target.value; });
         $('edgeThreshold').addEventListener('input', (e) => {
             const value = parseFloat(e.target.value);
@@ -727,10 +638,6 @@
             $('edgeThresholdValue').textContent = value >= 1 ? 'Off' : (fixed4.endsWith('0') ? value.toFixed(3) : fixed4);
         });
         $('edgeThreshold').addEventListener('change', requestRecompute);
-        $('snapWidth').addEventListener('input', (e) => {
-            $('snapWidthValue').textContent = e.target.value;
-        });
-        $('snapWidth').addEventListener('change', requestRecompute);
         $('smallComponentFaces').addEventListener('change', requestRecompute);
         $('maskMode').addEventListener('change', requestRecompute);
         $('fillOcclusion').addEventListener('change', updateBackfill);
@@ -778,12 +685,10 @@
             Downloader.saveDepthEXR(currentPost.depth, currentPost.width, currentPost.height, currentBaseName);
         });
         $('dlDepthInitial').addEventListener('click', () => {
-            if (!currentDepthUpsampleDebug) return;
+            if (!currentModelDepth) return;
             Downloader.saveDepthEXRAs(
-                currentDepthUpsampleDebug.initialDepth,
-                currentDepthUpsampleDebug.width,
-                currentDepthUpsampleDebug.height,
-                `${currentBaseName}_depth_initial.exr`
+                currentModelDepth.data, currentModelDepth.width, currentModelDepth.height,
+                `${currentBaseName}_depth_model.exr`
             );
         });
         $('dlNormal').addEventListener('click', () => {
@@ -810,47 +715,40 @@
         $('exportGLB').addEventListener('click', Viewer.exportGLB);
         $('exportPNG').addEventListener('click', Viewer.exportPNG);
 
-        updateDepthUpsampleLabels();
         updateFillMarginLabel();
         updateBackfillParallaxCutLabel();
         updateBackfillClampLabels();
         updateBackfillHolePreclaimLabel();
         updateBackfillFarPriorityLabel();
         Viewer.setBackfillParallaxCutK(getBackfillParallaxCutK());
-        [
-            'depthUpsampleEnable',
-            'depthInitialMode',
-            'depthTreatZeroInvalid',
-            'depthInvalidValue'
-        ].forEach(id => $(id).addEventListener('change', requestRecompute));
-        [
-            'depthUpsampleRadius',
-            'depthSigmaSpace',
-            'depthSigmaColor',
-            'depthSigmaDepth'
-        ].forEach(id => {
-            $(id).addEventListener('input', updateDepthUpsampleLabels);
-            $(id).addEventListener('change', requestRecompute);
-        });
+        $('depthUpsampleEnable').addEventListener('change', requestRecompute);
     }
 
-    function restorePreferences() {
+    function selectModel(key) {
+        currentModelKey = key;
+        $('modelSelect').value = key;
+        Inference.setModel(key);
+        modelReady = false; // 次回処理時に再ロード
+    }
+
+    // 前回のモデル。無ければ WebGPU が使える環境では MoGe-3、それ以外は軽い MoGe-2 ViT-B
+    async function restoreModel() {
+        let saved = null;
         try {
-            const savedModel = localStorage.getItem(MODEL_STORAGE_KEY);
-            if (savedModel && Inference.MODELS[savedModel]) {
-                currentModelKey = savedModel;
-                $('modelSelect').value = savedModel;
-                Inference.setModel(savedModel);
-            }
+            saved = localStorage.getItem(MODEL_STORAGE_KEY);
         } catch (e) {
             console.warn('Failed to restore the model preference:', e);
         }
+        if (saved && Inference.MODELS[saved]) return selectModel(saved);
+        const initial = currentModelKey;
+        const { available } = await Inference.detectWebGPU();
+        if (available && currentModelKey === initial && !processingImage) selectModel('moge3');
     }
 
     window.addEventListener('DOMContentLoaded', () => {
         Viewer.init();
-        restorePreferences();
         setupDropZone();
         setupControls();
+        restoreModel();
     });
 })();

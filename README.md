@@ -1,8 +1,10 @@
 # Image to Mesh Web
 
-Image to Mesh Web converts a single browser-supported image into an interactive 3D mesh using MoGe-2. Inference, geometry processing, viewing, and export run locally in your browser.
+Image to Mesh Web converts a single browser-supported image into an interactive 3D mesh using MoGe-3 or MoGe-2. Inference, geometry processing, viewing, and export run locally in your browser.
 
 **[Open Image to Mesh Web](https://tomosud.github.io/Image_to_Mesh_web/)**
+
+> **Non-commercial use only.** The source code is MIT, but the model weights the app downloads are licensed under CC BY-NC-SA 4.0. See [License](#license).
 
 
 
@@ -15,28 +17,28 @@ https://github.com/user-attachments/assets/2bca6cc5-9767-4a25-8ad2-66199f2c8c7b
 
 ## Features
 
-- Single-image depth and 3D geometry estimation with MoGe-2
-- ViT-S, ViT-B, and ViT-L model choices
-- WebGPU inference with automatic WASM fallback
-- RGB-guided high-resolution depth upsampling, capped at 2048 px on the long edge
+- Single-image depth and 3D geometry estimation with MoGe-3 (sharp outlines and thin structures) or the lighter MoGe-2
+- WebGPU inference, with automatic WASM fallback for MoGe-2 ViT-B / ViT-S
+- High-resolution depth, capped at 2048 px on the long edge, whose object outlines follow the image
+- Each outline pixel is assigned to one surface instead of being averaged, so no stretched skirts between foreground and background
 - Textured mesh, point-cloud, wireframe, and unlit display modes
 - Optional display-side polygon reduction using meshoptimizer in a Web Worker
 - Progress HUD for inference, depth post-processing, mesh generation, backfill, and polygon reduction
 - Estimated source-camera view
 - Three-point horizontal-plane direction adjustment
-- Adjustable masking and depth-edge cleanup
+- Adjustable masking and depth-edge handling
 - Depth EXR, tangent-space normal map PNG, aligned World Position EXR, OBJ ZIP, GLB, and PNG export
 - Local browser processing; input images are not uploaded
 
 ## Requirements
 
 - Current Google Chrome or Microsoft Edge
-- A WebGPU-capable GPU is recommended
+- A WebGPU-capable GPU. Required for MoGe-3 and MoGe-2 ViT-L, recommended for the others
 - Internet access for the first model and library download
 - A browser-supported input image such as JPG, PNG, WebP, AVIF, GIF, or BMP
 - HTTPS or a local HTTP server. Module workers used by polygon reduction do not work from `file://`
 
-ViT-L requires substantial GPU and system memory. Use ViT-B or ViT-S if loading or inference fails.
+MoGe-3 and MoGe-2 ViT-L require several GB of GPU and system memory. Use MoGe-2 ViT-B or ViT-S if loading or inference fails.
 
 ## GitHub Pages Compatibility
 
@@ -69,7 +71,7 @@ To process a different image, click **Another Image**. The page reloads to relea
 
 ## Horizontal Grid and Camera Rotation
 
-The initial camera uses the focal length estimated by MoGe-2 and opens from the input image's front-facing composition.
+The initial camera uses the focal length estimated by the model and opens from the input image's front-facing composition.
 
 For tabletop scenes or images shot from above, the default image-up axis may not match the scene's real horizontal plane. Use **Adjust Horizontal Grid** to define it manually:
 
@@ -95,11 +97,12 @@ Camera navigation follows Maya-style mouse chords:
 
 ### Model
 
-| Model | Recommended use | Approximate size |
+| Model | Recommended use | Download |
 |---|---|---:|
-| ViT-S | Lowest memory use and fastest loading | 150 MB |
-| ViT-B | Balanced quality and memory use; default | 400 MB |
-| ViT-L | Highest quality; WebGPU and ample memory recommended | 1.32 GB |
+| MoGe-3 ViT-L | Best outlines, thin structures and flat surfaces. WebGPU only; default when WebGPU is available | 1.5 GB |
+| MoGe-2 ViT-L | WebGPU only | 1.3 GB |
+| MoGe-2 ViT-B | Balanced quality and memory use; default without WebGPU | 420 MB |
+| MoGe-2 ViT-S | Lowest memory use and fastest loading | 140 MB |
 
 Changing the model requires **Recompute** and runs inference again. The last successfully used model is restored on the next visit.
 
@@ -114,46 +117,31 @@ Controls the internal inference resolution.
 
 ### High-Res Depth
 
-Upsamples the metric depth after MoGe-2 inference and before geometry, edge snapping, world-position generation, backfill, and exports.
+Brings the metric depth from the model's resolution to the input image resolution before mesh generation, world positions, backfill, and exports.
 
-- Target resolution follows the input image aspect ratio
-- Long edge is capped at `2048` px
-- WebGPU applies an RGB-guided joint bilateral filter
-- If WebGPU is unavailable, the status line clearly reports the fallback and the tool uses the internal initial resize mode
-- Depth stays as float32 meters during processing
-
-Advanced high-resolution depth parameters are kept as internal defaults and are not shown in the main UI.
+- The long edge is capped at `2048` px
+- Smooth surfaces are interpolated in inverse depth, which keeps flat surfaces flat
+- Object outlines follow the image colors (see Edge Threshold)
+- When off, the mesh uses the model's resolution
 
 ### Edge Threshold
 
-Controls EdgeSnap detection of sharp depth discontinuities. The implementation compares horizontal and vertical neighboring depth samples; if their relative depth jump is above this value, both pixels are marked for snapping.
+How large a relative depth change counts as an edge.
 
-Marked pixels are not deleted. Stable neighboring depth areas propagate into the marked pixels, so in-between ramp values are replaced by the nearest near/far surface in log-depth space. The viewer also enables mesh seam splitting while Edge Threshold is not `Off`; the actual face-splitting test uses a fixed `0.10` relative depth jump.
+Around an edge, a model's depth is a blend of the near and the far surface and belongs to neither. Instead of keeping or averaging that blend, the app collects the candidate surfaces near each edge pixel (near, far, or sky) and picks exactly one, using the original depth and the pixel color. The mesh is then split between the two sides; the splitting test uses a fixed `0.10` relative depth jump.
 
-- Range: `0.005`–`1.000`
+- Range: `0.0001`–`1.000`
 - Default: `0.050`
-- Lower values detect and split more edges
-- Higher values keep more surfaces connected but may leave stretched geometry
-- `1.000` displays as `Off` and disables edge snapping and splitting
+- Lower values treat more places as edges
+- `1.000` displays as `Off` and disables edge handling and mesh splitting
 
 The setting is applied automatically when the slider is released. Model inference is not repeated.
 
-If surfaces that belong together get split apart, raise the value. If long stretched surfaces appear between foreground and background, lower it.
-
-### Snap Width
-
-Maximum number of EdgeSnap propagation passes from stable depth areas into marked edge pixels.
-
-- Range: `1`–`32`
-- Default: `8`
-- Increase if thick detected ramps still leave in-between depth values
-- Pixels not reached within this limit keep their original depth
-
 ### Sky / Masked Area
 
-MoGe-2 marks sky, transparent/reflective surfaces, and uncertain regions as invalid. This selector decides what happens to those pixels. Changes are applied immediately without rerunning inference.
+The model marks sky, transparent/reflective surfaces, and uncertain regions as invalid. This selector decides what happens to those pixels. Changes are applied immediately without rerunning inference.
 
-- **Sky Backdrop** (default): keeps the masked pixels and places them on a flat plane far behind the scene, at `max(2 × deepest valid depth, 100 m)`. The original image colors are used, so the sky becomes a natural matte-painting backdrop. The boundary against foreground geometry is handled by the normal edge snapping and splitting.
+- **Sky Backdrop** (default): keeps the masked pixels and places them on a flat plane far behind the scene, at `max(2 × deepest valid depth, 100 m)`. The original image colors are used, so the sky becomes a natural matte-painting backdrop. The boundary against foreground geometry is handled by the normal edge handling and splitting.
 - **Apply Mask OFF**: keeps the model's raw predicted depth for masked pixels. The sky may appear at an arbitrary distance (the model has no supervision there).
 - **Apply Mask ON**: removes the masked regions entirely, leaving holes.
 
@@ -167,6 +155,7 @@ Backfill creates a second background layer behind depth-edge silhouettes.
 - Range: `0.5%` to `50%`
 - Default: `25%`
 - The UI also shows the equivalent processing-grid pixel distance in parentheses after an image is loaded
+- Colors spread from the background, and fine background texture is mirrored into the fill so it does not look flat
 - Increasing the value extends both the backfill mesh area and its generated texture farther behind foreground silhouettes
 - **Backfill Parallax Cut** controls only the backfill mesh face cut. It is a multiplier of scene median disparity, default `0.50x`
 - Higher values keep more backfill connected; lower values cut foreground-facing smears more aggressively
@@ -193,7 +182,6 @@ When **Reduce Polygons** is enabled, the viewer keeps the full generated mesh fi
 - Error limit: `0.02` in the adaptive screen/disparity simplification space
 - UVs and original vertex positions are preserved for retained vertices; the adaptive screen/disparity coordinates are used only to choose which triangles are removed
 - Main mesh and backfill boundaries are smoothed before simplification
-- Very thin boundary-only artifacts from smoothed/reduced edges are removed after simplification
 - Fill B is reduced but skips the boundary smoothing pass
 - If the worker or meshoptimizer fails to initialize, polygon reduction is disabled and the full-resolution display remains usable
 
@@ -220,8 +208,8 @@ Reduction needs an HTTP(S) origin because it uses `js/reduce_worker.js` as a mod
 |---|---|
 | Original | Original input image file |
 | Depth (EXR) | 32-bit FLOAT camera depth in the `Y` channel |
-| Initial Depth (EXR) | Debug 32-bit FLOAT depth after initial high-resolution resize and before RGB-guided filtering |
-| Normal Map (PNG) | RGB tangent-space normal map generated from MoGe-2 normals |
+| Model Depth (EXR) | 32-bit FLOAT depth at the model's own resolution, before edge handling and upscaling |
+| Normal Map (PNG) | RGB tangent-space normal map generated from the model's normals |
 | Aligned WorldPos (EXR) | 32-bit FLOAT positions with `R=X`, `G=Y`, and `B=Z` |
 | Backfill WorldPos (EXR) | 32-bit FLOAT positions for the generated occlusion backfill layer |
 | Backfill Texture (PNG) | Texture generated for the occlusion backfill layer |
@@ -255,7 +243,7 @@ Depth EXR remains in the original camera-depth coordinate system.
 
 - Update Chrome or Edge.
 - Close other GPU-heavy tabs and applications.
-- Select ViT-S or ViT-B.
+- Select MoGe-2 ViT-B or ViT-S.
 - Reload the page and try again.
 
 ### Inference stops or does not return
@@ -268,19 +256,15 @@ Depth EXR remains in the original camera-depth coordinate system.
 ### Long surfaces stretch across depth boundaries
 
 - Lower **Edge Threshold**.
-- Raise **Snap Width** for wide or blurred edges.
+- Use MoGe-3 if your GPU can run it.
 - Set **Sky / Masked Area** to Sky Backdrop or Apply Mask ON.
 - Increase Quality if memory permits.
 
 ### Too much geometry is missing or split apart
 
 - Raise **Edge Threshold**.
-- Set Edge Threshold to `Off` for no edge snapping and splitting.
+- Set Edge Threshold to `Off` for no edge handling and splitting.
 - Set **Sky / Masked Area** to Apply Mask OFF if the validity mask removes useful areas.
-
-### Edge diamonds or thin sliver polygons remain
-
-The reduction worker removes boundary-only triangles and very thin boundary slivers after simplification. If artifacts are still visible, disable **Reduce Polygons** for full-resolution display/export, or increase **Edge Threshold** so fewer depth seams are created.
 
 ### Polygon reduction does not run
 
@@ -323,13 +307,31 @@ Input images and generated geometry remain in the browser. Network access is use
 
 ## License
 
-This tool is released under the [MIT License](LICENSE).
+**The app as a whole is for non-commercial use only**, because of the model weights it downloads.
 
-Inference uses MoGe-2 from [microsoft/MoGe](https://github.com/microsoft/moge). MoGe code is licensed under the MIT License, while the DINOv2 code included in MoGe is licensed under the Apache License 2.0. Use the models and related components in accordance with their respective licenses.
+### Source code
+
+The source code in this repository is released under the [MIT License](LICENSE).
+
+### Model weights
+
+No weights are stored in this repository; the browser downloads them on first use.
+
+- MoGe-3 and MoGe-2 are by Microsoft and the MoGe authors: [microsoft/MoGe](https://github.com/microsoft/MoGe). The code is MIT (its DINOv2 modules: Apache License 2.0).
+- The pretrained **weights** are licensed under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/): attribution, non-commercial, share-alike.
+- The app uses community ONNX conversions, pinned to a fixed revision, because no official ONNX files are publicly available at the moment. The license above applies to them whatever label the mirror shows.
+  - MoGe-3 ViT-L: [bukuroo/MoGe3-ONNX](https://huggingface.co/bukuroo/MoGe3-ONNX)
+  - MoGe-2: [ViT-S](https://huggingface.co/ShaderError/perspectra-moge-2-vits-normal-onnx), [ViT-B](https://huggingface.co/ShaderError/perspectra-moge-2-vitb-normal-onnx), [ViT-L](https://huggingface.co/ShaderError/perspectra-moge-2-vitl-normal-onnx) (unmodified copies of the authors' former release)
+- The weights were trained on datasets with their own terms, several of them non-commercial or research-only. See the [official model card](https://huggingface.co/microsoft/moge-3-vitl).
+
+> This model was made using the Waymo Open Dataset, provided by Waymo LLC under the Waymo Dataset License Agreement for Non-Commercial Use, available at https://waymo.com/open/terms, and your access and use of such work are governed by the terms and conditions therein.
+
+### Method credits
+
+- Edge handling is an independent implementation inspired by the idea of [MDA: Modeling Depth Ambiguity](https://biansy000.github.io/mda-site/) (Bian et al., [arXiv:2606.02552](https://arxiv.org/abs/2606.02552)). No MDA code or weights are used.
 
 ### Third-party libraries
 
-- meshoptimizer (`js/vendor/meshopt_simplifier.js`)
-  License: MIT License
-  Copyright (c) 2016-2026 Arseny Kapoulkine
-  Source: https://github.com/zeux/meshoptimizer / https://www.npmjs.com/package/meshoptimizer
+- [three.js](https://github.com/mrdoob/three.js) 0.188.0 (jsDelivr) — MIT License
+- [ONNX Runtime Web](https://github.com/microsoft/onnxruntime) 1.31.1 (jsDelivr) — MIT License
+- [meshoptimizer](https://github.com/zeux/meshoptimizer) (`js/vendor/meshopt_simplifier.js`) — MIT License, Copyright (c) 2016-2026 Arseny Kapoulkine

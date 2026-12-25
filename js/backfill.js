@@ -38,6 +38,22 @@ const Backfill = (function () {
         return out;
     }
 
+    // 4ch の box blur（横→縦、累積和）。4ch 目を重みとして使う
+    function boxBlur4(a, W, H, r) {
+        const line = new Float64Array((Math.max(W, H) + 1) * 4);
+        const run = (start, stride, n) => {
+            for (let k = 0; k < n; k++) {
+                for (let c = 0; c < 4; c++) line[(k + 1) * 4 + c] = line[k * 4 + c] + a[(start + k * stride) * 4 + c];
+            }
+            for (let k = 0; k < n; k++) {
+                const lo = Math.max(0, k - r) * 4, hi = Math.min(n, k + r + 1) * 4;
+                for (let c = 0; c < 4; c++) a[(start + k * stride) * 4 + c] = line[hi + c] - line[lo + c];
+            }
+        };
+        for (let y = 0; y < H; y++) run(y * W, 1, W);
+        for (let x = 0; x < W; x++) run(x, W, H);
+    }
+
     // メイン処理
     // input: { depth: Float32[H*W](metric), validMask: Uint8(切断後有効), holeMask: Uint8(エッジ切断で消えた画素),
     //          intrinsics: {fx,fy,cx,cy}(正規化), color: ImageData(元解像度), width, height }
@@ -192,7 +208,7 @@ const Backfill = (function () {
         const colorBase = resampleColor(input.color, W, H);
 
         // ---- 1e. 種の depth/色をロバスト化（突出画素・混色・縞の無視）----
-        // エッジ直上の種は、前景との混色や EdgeSnap で吸着し切れなかった中間段差
+        // エッジ直上の種は、前景との混色や、わずかに残った中間段差
         // （＝背景の台地より手前に突出した薄い帯）を含みやすい。これらは段差で別ラベルに
         // なり、前景に隣接するため BFS で勝ってしまい、手前へ伸びる・縞になる原因になる。
         // 各種の近傍窓で「最も奥の台地」を推定し、その台地の深度・色に置き換える:
@@ -399,11 +415,21 @@ const Backfill = (function () {
         const bgDisp = new Float32Array(N);
         const colorF = new Float32Array(N * 3);
         let filledPx = 0;
+        const root = new Int32Array(N);      // 割り当て元の種。模様の折り返し（節5b）の軸
+        // j に i の割り当て（背景面・色・種）を引き継ぐ
+        const inherit = (j, i) => {
+            label[j] = label[i];
+            root[j] = root[i];
+            colorF[j * 3] = colorF[i * 3];
+            colorF[j * 3 + 1] = colorF[i * 3 + 1];
+            colorF[j * 3 + 2] = colorF[i * 3 + 2];
+        };
         const seedList = new Int32Array(N);
         let seedListLen = 0;
         for (let i = 0; i < N; i++) {
             if (!seed[i]) continue;
             dist[i] = 0;
+            root[i] = i;
             bgDisp[i] = seedDispRobust[i];       // 突出画素を無視した台地深度をターゲットに
             colorF[i * 3] = seedColRobust[i * 3];
             colorF[i * 3 + 1] = seedColRobust[i * 3 + 1];
@@ -462,10 +488,7 @@ const Backfill = (function () {
                     else holePreclaimOverrides++;
                     dist[j] = Math.min(p + 1, marginPx);
                     bgDisp[j] = candidate;
-                    label[j] = label[src];
-                    colorF[j * 3] = colorF[src * 3];
-                    colorF[j * 3 + 1] = colorF[src * 3 + 1];
-                    colorF[j * 3 + 2] = colorF[src * 3 + 2];
+                    inherit(j, src);
                     synth[j] = 1;
                     nextFrontier[nextFrontierLen++] = j;
                     preclaimOrder[preclaimOrderLen++] = j;
@@ -495,12 +518,9 @@ const Backfill = (function () {
                     invDisp[j] > bgDisp[i] * (1 + jumpTol);
                 if (!isHole && !isForeground) continue;
                 dist[j] = dist[i] + 1;
-                label[j] = label[i];
+                inherit(j, i);
                 // 等深度コピーではなく、割り当てラベル平面のこの画素での disparity を延長ターゲットにする
                 bgDisp[j] = targetDisp(label[j], j);
-                colorF[j * 3] = colorF[i * 3];
-                colorF[j * 3 + 1] = colorF[i * 3 + 1];
-                colorF[j * 3 + 2] = colorF[i * 3 + 2];
                 synth[j] = 1;
                 filledPx++;
                 queue[tail++] = j;
@@ -545,11 +565,8 @@ const Backfill = (function () {
                 for (let k = 0; k < changedLen; k++) {
                     const i = changed[k], j = sources[k];
                     if (!(bgDisp[j] < bgDisp[i] / (1 + jumpTol))) continue;
-                    label[i] = label[j];
+                    inherit(i, j);
                     bgDisp[i] = targetDisp(label[i], i);
-                    colorF[i * 3] = colorF[j * 3];
-                    colorF[i * 3 + 1] = colorF[j * 3 + 1];
-                    colorF[i * 3 + 2] = colorF[j * 3 + 2];
                     dist[i] = Math.min(marginPx, Math.max(0, dist[j]) + 1);
                     farPriorityOverrides++;
                 }
@@ -665,10 +682,7 @@ const Backfill = (function () {
                         if (best > cur) {
                             synth[i] = 1;
                             bgDisp[i] = best;
-                            label[i] = label[bj];
-                            colorF[i * 3] = colorF[bj * 3];
-                            colorF[i * 3 + 1] = colorF[bj * 3 + 1];
-                            colorF[i * 3 + 2] = colorF[bj * 3 + 2];
+                            inherit(i, bj);
                             dist[i] = RAMP_PX;   // 裏当てとして PUSH_BACK フル
                             changed = true;
                         }
@@ -728,7 +742,7 @@ const Backfill = (function () {
         // 方向へ平行に敷くため高周波エッジでは縞に見える。間隔を 16,8,4,2,1 と変える à-trous
         // 平滑化で「徐々に広がる」拡散をかけ、少ないパスで遠方まで均して縞を溶かす（別ラベル
         // とは混ぜない）。粗いスケールほど広く、細かいスケールで局所を整える。
-        // 縞が残るなら ATROUS_PASSES を増やす。完全な除去は将来 inpainting で対応。
+        // 細かい模様は消えるので、節5b で背景から補う。
         const ATROUS_SCALES = [16, 8, 4, 2, 1];
         const ATROUS_PASSES = 3;
         for (const s of ATROUS_SCALES) {
@@ -751,6 +765,73 @@ const Backfill = (function () {
                 }
             }
         }
+        addMirroredDetail();
+
+        // ---- 5b. 模様の補完 ----
+        // 拡散した色はのっぺりするため、背景側の細かい模様（元の色 - ぼかし）を種のエッジで
+        // 折り返して重ねる。明るさは拡散色のままなので継ぎ目は出ない。
+        function addMirroredDetail() {
+            const DETAIL_MAX_RMS = 12; // これを超えると弱め、2倍で使わない（0..255）
+            // 種までの距離が最短になるよう、隣の種を採用していく（BFS は4近傍なので偏る）
+            for (let pass = 0; pass < 2; pass++) {
+                for (let q = 0; q < synthListLen; q++) {
+                    const i = synthList[pass ? synthListLen - 1 - q : q];
+                    const x = i % W, y = (i / W) | 0;
+                    const d2 = (r) => (r % W - x) ** 2 + (((r / W) | 0) - y) ** 2;
+                    let best = d2(root[i]);
+                    for (let k = 0; k < 8; k++) {
+                        const nx = x + DX8[k], ny = y + DY8[k];
+                        if (nx < 0 || nx >= W || ny < 0 || ny >= H) continue;
+                        const j = ny * W + nx;
+                        if ((!synth[j] && !seed[j]) || label[j] !== label[i]) continue;
+                        const d = d2(root[j]);
+                        if (d < best) { best = d; root[i] = root[j]; }
+                    }
+                }
+            }
+            // 縁の数px（種と襟）は手前の色が混ざるので、模様としては使わない
+            const usable = (j) => validMask[j] && !synth[j] && !seed[j];
+            // 背景だけのぼかし
+            const radius = Math.max(2, Math.round(Math.max(W, H) / 300)); // 質感だけを取り出す幅。広いと物の形まで写る
+            const low = new Float32Array(N * 4);
+            for (let i = 0; i < N; i++) {
+                if (!usable(i)) continue;
+                for (let c = 0; c < 3; c++) low[i * 4 + c] = colorBase[i * 4 + c];
+                low[i * 4 + 3] = 1;
+            }
+            boxBlur4(low, W, H, radius);
+            // 局所コントラスト（二乗平均）。模様ではなく別の物が写っている場所を避けるのに使う
+            const contrast = new Float32Array(N * 4);
+            for (let i = 0; i < N; i++) {
+                if (!usable(i)) continue;
+                for (let c = 0; c < 3; c++) {
+                    contrast[i * 4 + c] = (colorBase[i * 4 + c] - low[i * 4 + c] / low[i * 4 + 3]) ** 2;
+                }
+                contrast[i * 4 + 3] = 1;
+            }
+            boxBlur4(contrast, W, H, radius);
+            for (let q = 0; q < synthListLen; q++) {
+                const i = synthList[q], r = root[i];
+                const rx = r % W, ry = (r / W) | 0;
+                const vx = rx - i % W, vy = ry - ((i / W) | 0);
+                for (let scale = 1; scale >= 0.25; scale /= 2) {
+                    const mx = Math.round(rx + vx * scale), my = Math.round(ry + vy * scale);
+                    if (mx < 0 || mx >= W || my < 0 || my >= H) continue;
+                    const m = my * W + mx;
+                    if (!usable(m)) continue;
+                    // 折り返し先が同じ背景面の上にあるときだけ使う
+                    const expect = targetDisp(label[i], m);
+                    if (Math.abs(invDisp[m] - expect) > 2 * jumpTol * expect) continue;
+                    const lw = low[m * 4 + 3];
+                    if (!(lw > 0)) continue;
+                    const rms = Math.sqrt((contrast[m * 4] + contrast[m * 4 + 1] + contrast[m * 4 + 2]) / (3 * contrast[m * 4 + 3]));
+                    const strength = Math.max(0, Math.min(1, 2 - rms / DETAIL_MAX_RMS));
+                    for (let c = 0; c < 3; c++) colorF[i * 3 + c] += strength * (colorBase[m * 4 + c] - low[m * 4 + c] / lw);
+                    break;
+                }
+            }
+        }
+
         // 出力テクスチャ: RGB は全画素（非対象は元画像色 → シーム/バイリニアのにじみ防止）、
         // alpha=255 は生成領域 ∪ 種のみ（有効領域の判定用）
         const colorOut = new Uint8Array(N * 4);

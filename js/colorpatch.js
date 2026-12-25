@@ -2,8 +2,8 @@
 // 深度エッジ周辺のテクスチャ画素は手前/奥の混色（撮像時のボケ・AA）を含む。
 // UV は元のまま（連続）とし、**元画像解像度**で混色帯だけを「自分側の台地の色」
 // で埋め直した表示/エクスポート用の画像を作る。
-// - 帯の定義はモデル解像度: EdgeSnap のランプ画素（srcRoot>=0）+ 深度段差対の両側
-// - 各画像画素の side ラベルは「スナップ後深度」そのもの。色の伝播は
+// - 帯 = 深度段差から bandPx 以内（空の書き割りとの境界も同じ段差として扱う）
+// - 各画像画素の side ラベルは「仕上げ後の深度」そのもの。色の伝播は
 //   相対深度差 <= SIDE_TOL の隣接画素からのみ受け取る → シームを色が越えない
 // - 元画像(currentImageData)は変更しない。戻り値は新しい ImageData 相当
 // - Original ダウンロードは原本ファイルのまま（main.js は表示/backfill にのみ使用）
@@ -15,22 +15,21 @@ const ColorPatch = (function () {
 
     // input: {
     //   image: ImageData | {data,width,height}  元画像（RGBA、元解像度）
-    //   depth: Float32Array(W*H)  スナップ後のメトリック深度
+    //   depth: Float32Array(W*H)  仕上げ後のメトリック深度
     //   validMask: Uint8Array(W*H)  1=有効
-    //   srcRoot: Int32Array(W*H)  EdgeSnap の吸着元（>=0 がランプ画素）
-    //   width, height: モデル解像度 W,H
+    //   width, height: 深度の解像度 W,H
     // }
     // 戻り値: { data: Uint8ClampedArray RGBA, width, height } | null（パッチ対象なし）
     function apply(input) {
-        const { image, depth, validMask, srcRoot, width: W, height: H } = input;
+        const { image, depth, validMask, width: W, height: H } = input;
         const N = W * H;
+        const bandPx = Math.max(3, Math.round(Math.max(W, H) / 600)); // 長辺 2048 で 3px
 
-        // 1. モデル解像度の混色帯: ランプ画素 + 深度段差対の両側1px
+        // 1. 混色帯: 深度段差の両側 bandPx
         const band = new Uint8Array(N);
         let bandCount = 0;
-        for (let i = 0; i < N; i++) {
-            if (srcRoot && srcRoot[i] >= 0) { band[i] = 1; bandCount++; }
-        }
+        let front = [];
+        const mark = (i) => { if (!band[i]) { band[i] = 1; bandCount++; front.push(i); } };
         for (let y = 0; y < H; y++) {
             for (let x = 0; x < W; x++) {
                 const i = y * W + x;
@@ -38,12 +37,19 @@ const ColorPatch = (function () {
                 for (let k = 0; k < 2; k++) {
                     const j = k === 0 ? (x + 1 < W ? i + 1 : -1) : (y + 1 < H ? i + W : -1);
                     if (j < 0 || !validMask[j]) continue;
-                    const minD = Math.max(Math.min(depth[i], depth[j]), 1e-6);
-                    if (Math.abs(depth[i] - depth[j]) / minD > JUMP_TOL) {
-                        if (!band[i]) { band[i] = 1; bandCount++; }
-                        if (!band[j]) { band[j] = 1; bandCount++; }
-                    }
+                    if (Math.abs(depth[i] - depth[j]) > JUMP_TOL * Math.min(depth[i], depth[j])) { mark(i); mark(j); }
                 }
+            }
+        }
+        for (let pass = 1; pass < bandPx; pass++) {
+            const current = front;
+            front = [];
+            for (const i of current) {
+                const x = i % W;
+                if (x + 1 < W && validMask[i + 1]) mark(i + 1);
+                if (x > 0 && validMask[i - 1]) mark(i - 1);
+                if (i + W < N && validMask[i + W]) mark(i + W);
+                if (i - W >= 0 && validMask[i - W]) mark(i - W);
             }
         }
         if (bandCount === 0) return null;

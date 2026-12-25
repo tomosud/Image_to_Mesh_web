@@ -10,8 +10,8 @@ const MogePost = (function () {
     // normalized view plane uv の格子値（インライン計算）
     // span_x = aspect/√(1+aspect²), span_y = 1/√(1+aspect²)
     // u(x) = span_x*(2x-(W-1))/W, v(y) = span_y*(2y-(H-1))/H
-    function makeUV(W, H) {
-        const aspect = W / H;
+    // aspect は元画像の縦横比。出力格子は ViT のトークン数に丸められるので、W/H とは少し違うことがある
+    function makeUV(W, H, aspect = W / H) {
         const sq = Math.sqrt(1 + aspect * aspect);
         const spanX = aspect / sq;
         const spanY = 1 / sq;
@@ -24,8 +24,8 @@ const MogePost = (function () {
     // 公式実装と同じく shift=0 から LM 法で最小化する。shift を正の
     // depth 範囲に事前制約すると外れ値に引っ張られるため、制約しない。
     // 高速化のため最大 64x64 点を均等サンプリングする。
-    function recoverFocalShift(points, W, H, maskBin) {
-        const { spanX, spanY } = makeUV(W, H);
+    function recoverFocalShift(points, W, H, maskBin, imageAspect) {
+        const { spanX, spanY } = makeUV(W, H, imageAspect);
 
         const us = [], vs = [], xs = [], ys = [], zs = [];
         const sampleW = Math.min(64, W);
@@ -48,7 +48,7 @@ const MogePost = (function () {
 
         let n = zs.length;
         // 有効画素が少なすぎる場合は全画素で再計算
-        if (n < 2 && maskBin) return recoverFocalShift(points, W, H, null);
+        if (n < 2 && maskBin) return recoverFocalShift(points, W, H, null, imageAspect);
         if (n < 2) return { focal: 1.0, shift: 0.0 };
 
         // 与えられた shift に対する最適 focal と残差二乗和
@@ -120,7 +120,7 @@ const MogePost = (function () {
     // メイン後処理
     // moge: { points, normal, mask, metricScale, width, height }
     // opts: { useMetric: bool }（既定 true）
-    // 戻り値: { points: Float32[H*W*3] (camera, metric), depth: Float32[H*W],
+    // 戻り値: { depth: Float32[H*W] (metric), normal,
     //          mask: Uint8[H*W], intrinsics: {fx,fy,cx,cy,focal,shift}, width, height }
     function process(moge, opts) {
         opts = opts || {};
@@ -139,20 +139,18 @@ const MogePost = (function () {
         }
 
         // focal/shift 復元
-        const { focal, shift } = recoverFocalShift(points, W, H, maskRaw ? maskBin : null);
+        const { focal, shift } = recoverFocalShift(points, W, H, maskRaw ? maskBin : null, moge.aspect);
 
         // 正規化 intrinsics（cx=cy=0.5）
-        const { aspect, sq } = makeUV(W, H);
+        const { aspect, sq } = makeUV(W, H, moge.aspect);
         const fx = focal / 2 * sq / aspect;
         const fy = focal / 2 * sq;
         const cx = 0.5, cy = 0.5;
 
-        // depth と再投影（force_projection 相当）
-        const outPoints = new Float32Array(W * H * 3);
+        // 点への再投影（force_projection 相当）は後段の projectPoints で一度だけ行う
         const depth = new Float32Array(W * H);
 
         for (let y = 0; y < H; y++) {
-            const v01 = (y + 0.5) / H;
             for (let x = 0; x < W; x++) {
                 const idx = y * W + x;
                 const pz = points[idx * 3 + 2];
@@ -164,14 +162,6 @@ const MogePost = (function () {
                 }
                 z *= metricScale;
 
-                const u01 = (x + 0.5) / W;
-                const X = (u01 - cx) / fx * z;
-                const Y = (v01 - cy) / fy * z;
-
-                const oi = idx * 3;
-                outPoints[oi] = X;
-                outPoints[oi + 1] = Y;
-                outPoints[oi + 2] = z;
                 depth[idx] = z;
             }
         }
@@ -195,7 +185,6 @@ const MogePost = (function () {
         });
 
         return {
-            points: outPoints,
             depth: depth,
             mask: maskBin,
             normal: moge.normal || null,
@@ -206,93 +195,35 @@ const MogePost = (function () {
         };
     }
 
-    // MoGe's official mesh export removes depth-edge pixels before topology is
-    // built. This browser equivalent invalidates both sides of a discontinuity,
-    // so the same cleanup affects points, meshes, and all geometry exports.
-    function cleanDepthMask(depth, baseMask, W, H, rtol, applyBaseMask) {
-        rtol = Number.isFinite(rtol) ? Math.max(rtol, 0) : 0.04;
-        const mask = new Uint8Array(W * H);
-        const rejected = new Uint8Array(W * H);
-
-        for (let i = 0; i < W * H; i++) {
-            const validDepth = Number.isFinite(depth[i]) && depth[i] > 0;
-            const validBase = !applyBaseMask || !baseMask || baseMask[i] !== 0;
-            mask[i] = validDepth && validBase ? 1 : 0;
+    // 空の書き割り（Sky Backdrop）: 実ジオメトリでない画素（空・不確実領域・無効深度）を
+    // 「最大深度×2 か 100m の大きい方」の一定Z平面に置く。建物等との境界は、
+    // 通常の深度段差としてシーム分割が処理する。depth を書き換え、mask を全画素 1 にする。
+    function fillBackdrop(depth, mask) {
+        let maxD = 0;
+        for (let i = 0; i < depth.length; i++) {
+            if (mask[i] && depth[i] > maxD) maxD = depth[i];
         }
+        if (!(maxD > 0)) return; // 有効画素なし（backdrop の基準が取れない）
+        const dFar = Math.max(maxD * 2, 100);
+        for (let i = 0; i < depth.length; i++) if (!mask[i]) depth[i] = dFar;
+        mask.fill(1);
+    }
 
-        if (rtol >= 1) {
-            let kept = 0;
-            for (let i = 0; i < mask.length; i++) kept += mask[i];
-            console.log('[MogePost edge cleanup]', { rtol: 'off', kept, removed: mask.length - kept, size: `${W}x${H}` });
-            return mask;
-        }
-
-        // Compare each horizontal/vertical grid edge once. Diagonal checks and
-        // mask erosion make silhouettes unnecessarily thick.
-        const offsets = [[1, 0], [0, 1]];
+    // depth を各画素のレイ上に置き、カメラ空間の点にする（X右/Y下/Z前）
+    function projectPoints(depth, mask, W, H, { fx, fy, cx, cy }) {
+        const out = new Float32Array(W * H * 3);
         for (let y = 0; y < H; y++) {
+            const ky = ((y + 0.5) / H - cy) / fy;
             for (let x = 0; x < W; x++) {
                 const i = y * W + x;
                 if (!mask[i]) continue;
-                for (const [dx, dy] of offsets) {
-                    const nx = x + dx, ny = y + dy;
-                    if (nx < 0 || nx >= W || ny < 0 || ny >= H) continue;
-                    const j = ny * W + nx;
-                    if (!mask[j]) continue;
-                    const minDepth = Math.max(Math.min(depth[i], depth[j]), 1e-6);
-                    const relativeJump = Math.abs(depth[i] - depth[j]) / minDepth;
-                    if (relativeJump > rtol) {
-                        rejected[i] = 1;
-                        rejected[j] = 1;
-                    }
-                }
+                out[i * 3] = ((x + 0.5) / W - cx) / fx * depth[i];
+                out[i * 3 + 1] = ky * depth[i];
+                out[i * 3 + 2] = depth[i];
             }
         }
-
-        let kept = 0, removed = 0;
-        for (let i = 0; i < mask.length; i++) {
-            if (rejected[i]) mask[i] = 0;
-            if (mask[i]) kept++; else removed++;
-        }
-        console.log('[MogePost edge cleanup]', { rtol, kept, removed, size: `${W}x${H}` });
-        return mask;
+        return out;
     }
 
-    // 空の書き割り（Sky Backdrop）: mask が除去する画素（空・不確実領域・無効深度）を
-    // 削除する代わりに「有効画素の最大深度×2 か 100m の大きい方」の一定Z平面として
-    // レイ上に再配置する。色は元画像の UV がそのまま使われるため、遠景のマット
-    // ペインティングとして違和感なく最奥に置かれる。
-    // 建物等との境界の大段差は EdgeSnap + シーム分割が通常のエッジとして処理する。
-    // validMask: 1=実ジオメトリ（cleanDepthMask の結果）。戻り値の validMask は全画素 1。
-    function fillBackdrop(depth, points, validMask, intrinsics, W, H) {
-        let maxD = 0;
-        for (let i = 0; i < W * H; i++) {
-            if (validMask[i] && depth[i] > maxD) maxD = depth[i];
-        }
-        if (!(maxD > 0)) return null; // 有効画素なし（backdrop の基準が取れない）
-        const dFar = Math.max(maxD * 2, 100);
-
-        const outDepth = Float32Array.from(depth);
-        const outPoints = Float32Array.from(points);
-        const outMask = new Uint8Array(W * H).fill(1);
-        const { fx, fy, cx, cy } = intrinsics;
-        let filled = 0;
-        for (let y = 0; y < H; y++) {
-            const v01 = (y + 0.5) / H;
-            for (let x = 0; x < W; x++) {
-                const i = y * W + x;
-                if (validMask[i]) continue;
-                const u01 = (x + 0.5) / W;
-                outDepth[i] = dFar;
-                outPoints[i * 3] = (u01 - cx) / fx * dFar;
-                outPoints[i * 3 + 1] = (v01 - cy) / fy * dFar;
-                outPoints[i * 3 + 2] = dFar;
-                filled++;
-            }
-        }
-        console.log('[MogePost backdrop]', { dFar: dFar.toFixed(2), maxValidDepth: maxD.toFixed(2), filled });
-        return { depth: outDepth, points: outPoints, validMask: outMask, backdropDepth: dFar };
-    }
-
-    return { process, recoverFocalShift, cleanDepthMask, fillBackdrop };
+    return { process, recoverFocalShift, fillBackdrop, projectPoints };
 })();

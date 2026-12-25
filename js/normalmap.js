@@ -1,8 +1,31 @@
 // Convert MoGe's camera-space normals into a tangent-space RGB normal map.
 // The tangent basis comes from the projected point map and its image UVs.
 const NormalMap = (function () {
-    function create(cameraNormals, cameraPoints, width, height, mask) {
-        if (!cameraNormals || cameraNormals.length < width * height * 3) return null;
+    // モデル解像度の法線を出力解像度へバイリニア拡大する
+    function resample(normals, w, h, W, H) {
+        if (w === W && h === H) return normals;
+        const out = new Float32Array(W * H * 3);
+        for (let y = 0; y < H; y++) {
+            const sy = Math.min(h - 1, Math.max(0, (y + 0.5) * h / H - 0.5));
+            const y0 = sy | 0, y1 = Math.min(h - 1, y0 + 1), fy = sy - y0;
+            for (let x = 0; x < W; x++) {
+                const sx = Math.min(w - 1, Math.max(0, (x + 0.5) * w / W - 0.5));
+                const x0 = sx | 0, x1 = Math.min(w - 1, x0 + 1), fx = sx - x0;
+                const a = (y0 * w + x0) * 3, b = (y0 * w + x1) * 3;
+                const c = (y1 * w + x0) * 3, d = (y1 * w + x1) * 3, o = (y * W + x) * 3;
+                for (let k = 0; k < 3; k++) {
+                    out[o + k] = (normals[a + k] * (1 - fx) + normals[b + k] * fx) * (1 - fy) +
+                        (normals[c + k] * (1 - fx) + normals[d + k] * fx) * fy;
+                }
+            }
+        }
+        return out;
+    }
+
+    // modelNormals: { data: Float32[h*w*3], width, height }（モデル解像度のカメラ空間法線）
+    function create(modelNormals, cameraPoints, width, height, mask) {
+        if (!modelNormals || !modelNormals.data) return null;
+        const cameraNormals = resample(modelNormals.data, modelNormals.width, modelNormals.height, width, height);
 
         const pixels = new Uint8Array(width * height * 4);
         const valid = (index) => {
@@ -52,10 +75,13 @@ const NormalMap = (function () {
                     continue;
                 }
 
-                const left = x > 0 && valid(index - 1) ? index - 1 : index;
-                const right = x + 1 < width && valid(index + 1) ? index + 1 : index;
-                const up = y > 0 && valid(index - width) ? index - width : index;
-                const down = y + 1 < height && valid(index + width) ? index + width : index;
+                // 深度段差の向こう側は別の面なので、接ベクトルの計算に使わない
+                const z = cameraPoints[index * 3 + 2];
+                const near = (j) => valid(j) && Math.abs(cameraPoints[j * 3 + 2] - z) <= 0.1 * z ? j : index;
+                const left = x > 0 ? near(index - 1) : index;
+                const right = x + 1 < width ? near(index + 1) : index;
+                const up = y > 0 ? near(index - width) : index;
+                const down = y + 1 < height ? near(index + width) : index;
                 if (left === right || up === down) {
                     neutral(pixelOffset);
                     continue;

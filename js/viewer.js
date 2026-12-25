@@ -1,7 +1,11 @@
 // viewer.js — three.js World Position メッシュビューア
 // 参照元 viewer/js/main.js を移植し、ドロップ非依存の API (Viewer.setData) に再構成。
 
-const Viewer = (function () {
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
+
+window.Viewer = (function () {
     let scene, camera, renderer, controls;
     let mesh, pointsMesh;
     let currentWorldPosData = null;   // { data: Float32Array(H*W*4) RGBA=XYZ+1, width, height }
@@ -48,7 +52,7 @@ const Viewer = (function () {
     let reductionWorkerQueue = Promise.resolve();
     const reductionWorkerRequests = new Map();
 
-    const REDUCE_WORKER_VERSION = '20260709-8'; // Keep in sync with index.html viewer.js cache-buster.
+    const REDUCE_WORKER_VERSION = '20261226-1'; // reduce_worker.js を変更したら更新
     const REDUCE_DEBOUNCE_MS = 400;
     const REDUCE_TARGET_RATIO = 0.05;
     const REDUCE_TARGET_ERROR = 0.02;
@@ -56,8 +60,6 @@ const Viewer = (function () {
     const DEPTH_AXIS_WEIGHT = 0.5;
     const UNLOCK_FAR_BORDERS = true;
     const FAR_BORDER_DISP_RATIO = 1.0;
-    const CLEAN_BOUNDARY_ARTIFACTS = true;
-    const BOUNDARY_ARTIFACT_MIN_ALTITUDE_CELLS = 0.75;
     const SMOOTH_ITERS = 3;
     const SMOOTH_LAMBDA = 0.5;
     const SMOOTH_CLAMP_CELLS = 0.75;
@@ -83,7 +85,7 @@ const Viewer = (function () {
         renderer.setSize(window.innerWidth, window.innerHeight);
         renderer.setPixelRatio(window.devicePixelRatio);
         renderer.setClearColor(0x000000, 0);
-        renderer.outputEncoding = THREE.sRGBEncoding;
+        renderer.outputColorSpace = THREE.SRGBColorSpace;
 
         createOrbitControls(new THREE.Vector3(), false);
 
@@ -104,11 +106,11 @@ const Viewer = (function () {
             reduceEl.addEventListener('change', () => setPolygonReductionEnabled(reduceEl.checked));
         }
 
-        scene.add(new THREE.AmbientLight(0xffffff, 0.6));
-        const d1 = new THREE.DirectionalLight(0xffffff, 0.8);
+        scene.add(new THREE.AmbientLight(0xffffff, 0.6 * Math.PI));
+        const d1 = new THREE.DirectionalLight(0xffffff, 0.8 * Math.PI);
         d1.position.set(5, 10, 7.5);
         scene.add(d1);
-        const d2 = new THREE.DirectionalLight(0x8888ff, 0.4);
+        const d2 = new THREE.DirectionalLight(0x8888ff, 0.4 * Math.PI);
         d2.position.set(-5, 5, -5);
         scene.add(d2);
 
@@ -257,9 +259,7 @@ const Viewer = (function () {
         const positions = geometry.attributes.position.array;
         const geometryUVs = geometry.attributes.uv.array;
 
-        // 色の UV は常に元画像のまま（深度のみ EdgeSnap でスナップ）。
-        // UV も吸着元へ差し替える方式はモデル解像度粒度のブロック/スジが出たため
-        // 廃止（docs/archive/PLAN_EDGE_COLOR_HISTORY.md）。エッジの混色はテクスチャ側に残る。
+        // 色の UV は常に元画像のまま。エッジの混色は ColorPatch がテクスチャ側で直す。
         for (let i = 0; i < positions.length; i += 3) {
             const vertexIndex = i / 3;
             const row = Math.floor(vertexIndex / meshWidth);
@@ -396,7 +396,7 @@ const Viewer = (function () {
             backfillTextureObject.magFilter = THREE.LinearFilter;
             backfillTextureObject.minFilter = THREE.LinearFilter;
             backfillTextureObject.generateMipmaps = false;
-            backfillTextureObject.encoding = THREE.sRGBEncoding;
+            backfillTextureObject.colorSpace = THREE.SRGBColorSpace;
         }
         return backfillTextureObject;
     }
@@ -516,7 +516,7 @@ const Viewer = (function () {
             fillBTextureObject.magFilter = THREE.LinearFilter;
             fillBTextureObject.minFilter = THREE.LinearFilter;
             fillBTextureObject.generateMipmaps = false;
-            fillBTextureObject.encoding = THREE.sRGBEncoding;
+            fillBTextureObject.colorSpace = THREE.SRGBColorSpace;
         }
         return fillBTextureObject;
     }
@@ -554,7 +554,7 @@ const Viewer = (function () {
 
     function createOrbitControls(target, frontSideOnly) {
         if (controls) controls.dispose();
-        controls = new THREE.OrbitControls(camera, renderer.domElement);
+        controls = new OrbitControls(camera, renderer.domElement);
         controls.enableDamping = true;
         controls.dampingFactor = 0.05;
         controls.zoomSpeed = 0.4;
@@ -582,7 +582,7 @@ const Viewer = (function () {
     // 主メッシュ用: 深度段差をまたぐセルを「削除」せず「切り離す」。
     // 段差セルは near/far の2枚のプレートに分割し、各プレートは相手側の角を
     // 「自分側の深度へ複製した頂点」で置き換えて1セル分延長する。
-    //   2 2 3 4 5 5 →（EdgeSnap 後）2 2 2 5 5 5 → 段差セルは
+    //   DepthModes の出力は 2 2 2 5 5 5 のように中間値を持たないので、段差セルは
     //   手前プレート（正面ビューを隙間なく覆う）と奥プレート（覗き込み時に
     //   奥面が続いて見える）の両方が所有する。
     // 複製頂点は同一画素レイ上の移動なので位置は元頂点の比率スケールで正確。
@@ -986,9 +986,7 @@ const Viewer = (function () {
                 REDUCE_UV_WEIGHT,
                 DEPTH_AXIS_WEIGHT,
                 UNLOCK_FAR_BORDERS,
-                FAR_BORDER_DISP_RATIO,
-                CLEAN_BOUNDARY_ARTIFACTS,
-                BOUNDARY_ARTIFACT_MIN_ALTITUDE_CELLS
+                FAR_BORDER_DISP_RATIO
             }
         };
         const response = await queueReductionJob(request);
@@ -1018,8 +1016,7 @@ const Viewer = (function () {
         const dispRef = Number.isFinite(stats.dispRef) ? stats.dispRef.toFixed(6) : 'n/a';
         const locked = Number.isFinite(stats.lockedBorderVerts) ? stats.lockedBorderVerts : 0;
         const border = Number.isFinite(stats.totalBorderVerts) ? stats.totalBorderVerts : 0;
-        const artifacts = Number.isFinite(stats.removedArtifactFaces) ? `, artifacts=${stats.removedArtifactFaces}` : '';
-        console.log(`[Reduce] ${name} ${facesBefore} -> ${facesAfter} faces, error=${error}, dispRef=${dispRef}, lockedBorder=${locked}/${border}${artifacts}${ms}`);
+        console.log(`[Reduce] ${name} ${facesBefore} -> ${facesAfter} faces, error=${error}, dispRef=${dispRef}, lockedBorder=${locked}/${border}${ms}`);
         setViewerProgress('Reducing polygons', `${name}: ${facesBefore} -> ${facesAfter} faces`);
     }
 
@@ -1165,7 +1162,7 @@ const Viewer = (function () {
             currentTextureObject.minFilter = THREE.LinearFilter;
             currentTextureObject.generateMipmaps = false;
             currentTextureObject.anisotropy = renderer.capabilities.getMaxAnisotropy();
-            currentTextureObject.encoding = THREE.sRGBEncoding;
+            currentTextureObject.colorSpace = THREE.SRGBColorSpace;
         }
         return currentTextureObject;
     }
@@ -1640,7 +1637,7 @@ const Viewer = (function () {
             camera.position.copy(activeOrbitPlane.center).add(cameraOffset);
         }
         camera.up.set(0, 1, 0);
-        // OrbitControls r128 caches the up-axis transform at construction.
+        // OrbitControls caches the up-axis transform at construction.
         createOrbitControls(activeOrbitPlane.center, false);
         camera.lookAt(activeOrbitPlane.center);
         controls.update();
@@ -2027,7 +2024,6 @@ const Viewer = (function () {
     async function exportGLB() {
         const source = mesh || pointsMesh;
         if (!source) { alert('No mesh is loaded.'); return; }
-        if (!THREE.GLTFExporter) { alert('GLTFExporter failed to load.'); return; }
         await flushReduction();
 
         const exportScene = new THREE.Scene();
@@ -2094,7 +2090,7 @@ const Viewer = (function () {
         }
 
         addExportCameras(exportScene);
-        const exporter = new THREE.GLTFExporter();
+        const exporter = new GLTFExporter();
         const cleanup = () => {
             exportGeometry.dispose();
             exportMaterial.dispose();
@@ -2107,6 +2103,11 @@ const Viewer = (function () {
             if (fillBMaterial) fillBMaterial.dispose();
             if (fillBGlbTexture) fillBGlbTexture.dispose();
         };
+        const fail = (error) => {
+            cleanup();
+            console.error(error);
+            alert('GLB export failed: ' + (error && error.message ? error.message : error));
+        };
         try {
             exporter.parse(exportScene, (result) => {
                 downloadBlob(
@@ -2114,11 +2115,9 @@ const Viewer = (function () {
                     `${(currentBaseName || 'scene').replace(/_worldposition$/, '')}_scene.glb`
                 );
                 cleanup();
-            }, { binary: true, onlyVisible: true, truncateDrawRange: true });
+            }, fail, { binary: true, onlyVisible: true });
         } catch (error) {
-            cleanup();
-            console.error(error);
-            alert('GLB export failed: ' + (error && error.message ? error.message : error));
+            fail(error);
         }
     }
 
@@ -2171,7 +2170,7 @@ const Viewer = (function () {
         context.putImageData(new ImageData(pixels, canvas.width, canvas.height), 0, 0);
         const texture = new THREE.CanvasTexture(canvas);
         texture.flipY = true;
-        if (isColor) texture.encoding = THREE.sRGBEncoding;
+        if (isColor) texture.colorSpace = THREE.SRGBColorSpace;
         texture.needsUpdate = true;
         return texture;
     }
@@ -2219,7 +2218,7 @@ const Viewer = (function () {
         exportRenderer.setSize(exportSize, exportSize, false);
         exportRenderer.setPixelRatio(1);
         exportRenderer.setClearColor(0x000000, 0);
-        exportRenderer.outputEncoding = THREE.sRGBEncoding;
+        exportRenderer.outputColorSpace = THREE.SRGBColorSpace;
         camera.aspect = 1.0;
         camera.updateProjectionMatrix();
         exportRenderer.render(scene, camera);
