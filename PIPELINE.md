@@ -94,15 +94,19 @@ backfill を作る」までに何が行われているかを、段階ごとに**
 - **各奥側エッジをそれぞれ独立に延長する（最奥1枚へ吸着しない）。**
   - 種を背景面ごとにラベル分けする（4近傍で disparity 比が近い種＝同一背景面。前景を
     挟んで分かれた背景は別ラベル）
-  - 通常 BFS 前に、全 seed から黒穴（`holeMask`）内だけへ `Backfill Hole Preclaim`（既定 `3px`）
+  - 割り当ての前に、全 seed から黒穴（`holeMask`）内だけへ `Backfill Hole Preclaim`（既定 `3px`）
     ぶん自己深度・ラベル・色を先取り拡張する。同じ黒穴画素で競合した場合は、より奥のラベル
     （小さい disparity）が勝つ。foreground 裏へは入らない
-  - 多源 BFS で各穴/前景画素を「最も近い奥側エッジ」に割り当て、その背景面の disparity・
-    ラベル・色を伝播する。深度の平滑化・色の平滑化はいずれも**同一ラベル内のみ**で行い、
-    別背景面（例: 空 vs 建物）が深度で膜になったり色が混ざったりしないようにする
-  - BFS 後、近傍 `Backfill Far Priority`（既定 `12px`）以内だけ**奥側優先**で再割り当てする。より奥のラベル（小さい disparity）
+  - 各穴/前景画素を、種からのコスト付き探索で背景面に割り当てる。1px 進むコストは
+    `(前景との disparity 比, 下限 0.4)² ÷ 見えている幅`。幅は種ごと・4方向ごとに、延ばす向きと
+    反対側へ段差なしで続く画素数。広く見えていて前景から離れた面ほど遠くまで延び、前景の横に
+    覗く小さな物（葉・椅子の背・手すり）は少ししか延びない
+  - 深度の補間・色の平滑化はいずれも**同一ラベル内のみ**で行い、別背景面（例: 空 vs 建物）が
+    深度で膜になったり色が混ざったりしないようにする
+  - 割り当て後、近傍 `Backfill Far Priority`（既定 `12px`）以内だけ**奥側優先**で再割り当てする。より奥のラベル（小さい disparity）
     が近くに届く場合は手前寄りラベルの伸長を置き換えるが、距離を限定するので全域が最奥1枚へ
     吸着しない
+  - 面どうしの境目を 3x3 の多数決でならす（2d）。1px 幅のギザギザが細い筋に見えるのを防ぐ
   - 穴（1b）の種は「最寄り帯（=前景）より jumpTol 以上奥」を全部取る。前景だけ除外する
     ので手前へ突き出さず、複数の背景面がそれぞれ延長される
 - **種の深度・色はロバスト化してから延長ターゲットにする（1e）。** エッジ直上の種は前景と
@@ -110,29 +114,18 @@ backfill を作る」までに何が行われているかを、段階ごとに**
   各種の近傍窓で far 側の台地 disparity を推定し、その台地帯（前景・突出画素は大 disparity
   として自動除外）の深度中央値・色中央値に置き換える。これで「手前へ急に伸びる」挙動と、
   高周波エッジ由来の色の縞を抑える。近くに台地が無い孤立背景は元の値を保つ
-- **延長ターゲットはラベル毎の disparity 平面フィット（1f。等深度ではない）。** 3D の平面は
-  スクリーン座標に対して disparity がアフィン（1/z = a·x + b·y + c）になるため、ラベルごとに
-  種（robust 値）+ 種から台地内へ `24px` 広げた有効画素を支持点に (x, y, disparity) を平面
-  フィット（ridge + 外れ値1回除去）し、BFS の割り当て値を「各画素のレイとそのラベル平面の
-  交点」にする。床・机・壁のような斜めの面が、エッジ深度のまま伸びる板ではなく傾きを保った
-  延長になる。評価はラベル内 disparity 範囲の ±50% でクランプして外挿の暴走を防ぎ、薄い
-  種帯で拘束できない方向の勾配は ridge により 0（=等深度）へ縮退する
-- **共面ラベルのブリッジ統合（2d）。** 前景を挟んで左右に分かれた同一面（例: 前景の両側の壁）
-  は別ラベルになり、延長同士が穴の中央でぶつかる disparity 段差 → 視差カットで開くシーム
-  （黒い隙間）になる。割り当てが接するラベル対で、互いの平面が相手の重心の disparity を
-  相対誤差 `0.15` 未満で予測し合えるなら同一面とみなして統合し、両ラベルの支持点で合同
-  フィットした1枚の平面で延長を張り直す（合同残差 `0.08` 超は取り消し）。統合後は深度・色の
-  平滑化もラベルを跨いで効くため内部シームが消える
+- **深度は、種の disparity を境界値にしたラプラス方程式の解（節3）。** ラベルごとに解く。3D の平面は
+  disparity が画面座標の1次式なので、両側に見えている床・壁はそのまま再現できる。解は境界値の
+  範囲を超えないため、**見えている背景より手前へは伸びない**。
+  平面を当てはめて外挿する方式は、壁と床のように折れた面や輪郭際の誤差で背景が手前へ大きく
+  伸びるため使わない
 - **カーテンクランプ（節3の出力時）。** 前景の下の生成 disparity は「局所前景のすぐ裏
-  （前景 disparity / (1+jumpTol)）」を上限にする。平面延長が前景より手前に出ることを防ぎつつ、
+  （前景 disparity / (1+jumpTol)）」を上限にする。生成面が前景より手前に出ることを防ぎつつ、
   前景シルエット際では fill が前景の背中へ寄るため、視点を振ったときの開き幅
-  （∝ 前景と fill の disparity 差）が小さくなる。BFS 中の判定値（bgDisp）には適用しない
-- **BFS の margin 外に残った穴を最寄りリムで閉じる（2c）。** 黒く残った holeMask 画素へ、層から
+  （∝ 前景と fill の disparity 差）が小さくなる。割り当て中の判定値（bgDisp）には適用しない
+- **margin 外に残った穴を最寄りリムで閉じる（2c）。** 黒く残った holeMask 画素へ、層から
   「最も手前(=最大 disparity)のリム値」を伝播して埋める。最寄りリムなので奥へ突き出さず、
   視差時の黒穴を減らす。`CLOSE_PASSES`=64 を超える巨大穴の芯は黒のまま
-- 生成 depth は同一ラベル内の平滑化中に `Backfill Front Clamp` / `Backfill Far Clamp` で制限する。
-  既定では front clamp `1.00x` により割り当てエッジより手前へ出さず、far clamp `4.0x` により
-  割り当てエッジ深度の4倍より奥へ飛ばない
 - 色は手順4で補正済みの表示/backfill 用画像をモデル解像度に縮小した基準色を、割り当て済み
   ラベルに沿って伝播し、間隔を 16,8,4,2,1 と変える à-trous 平滑化で徐々に拡散させて延長方向の
   縞を緩和する（同一ラベル内のみ）
@@ -180,7 +173,7 @@ backfill を作る」までに何が行われているかを、段階ごとに**
 | Small Component Faces | 6, 7 |
 | Fill Occlusion / Fill Margin | 7 |
 | Backfill Parallax Cut | 7（backfill メッシュの視差カットのみ。backfill 生成は再計算しない） |
-| Backfill Front Clamp / Far Clamp / Hole Preclaim / Far Priority | 7（backfill 生成深度・割り当ての調整。backfill のみ再生成） |
+| Backfill Hole Preclaim / Far Priority | 7（backfill 生成深度・割り当ての調整。backfill のみ再生成） |
 | Reduce Polygons | 8 |
 
 固定しきい値 / UI既定値:
@@ -188,11 +181,8 @@ backfill を作る」までに何が行われているかを、段階ごとに**
 - mesh seam split: relative depth jump `0.10`
 - Fill Margin UI: original image long edge percentage, default `25%`; converted to processing-grid `marginPx` before `Backfill.generate`
 - Backfill Parallax Cut: scene median disparity multiplier, default `0.50`
-- Backfill Front Clamp: max generated disparity multiplier, default `1.00`
-- Backfill Far Clamp: max generated depth multiplier, default `4.0`
 - Backfill Hole Preclaim: black-hole-only far-wins preclaim distance, default `3px`, `0` disables it
 - Backfill Far Priority: local far-label override distance, default `12px`, `0` disables it
 - backfill 種検出: relative depth jump `0.10`
-- backfill 平面フィット: 支持帯 `24px` / 支持点上限 `600` / 評価クランプ帯 ラベル範囲 `±50%`
-- backfill ブリッジ統合: 相互予測誤差 `0.15` 未満 / 合同フィット残差 `0.08` 以下
+- backfill 割り当て: disparity 比の下限 `0.4` / 境目の多数決 `6` 回
 - ColorPatch 帯・側判定: relative depth jump `0.10`

@@ -1,9 +1,8 @@
 // backfill.js — 遮蔽穴インペイント（docs/archive/PLAN_INPAINT_HISTORY.md 参照）
 // viewer が深度段差で面を除去して開く「幅ゼロの隙間」と、エッジ切断で消えた画素の両方を対象に、
-// 深度不連続の奥側画素を種として深度（ラベル毎の disparity 平面フィット + ラプラス平滑化）と
+// 深度不連続の奥側画素を種として、深度（種を境界値にした disparity の調和補間）と
 // 色（伝播 + 拡散）を前景の裏へ伸長し、第2レイヤー（world position + テクスチャ）を生成する。
-// 前景を挟んで分かれた共面ラベルはブリッジ統合し（2d）、前景の下の生成深度は
-// 「局所前景のすぐ裏」へカーテンクランプする（節3）。手前側の位置・色は一切参照しない。
+// 手前側の位置・色は一切参照しない。
 
 const Backfill = (function () {
 
@@ -57,7 +56,7 @@ const Backfill = (function () {
     // メイン処理
     // input: { depth: Float32[H*W](metric), validMask: Uint8(切断後有効), holeMask: Uint8(エッジ切断で消えた画素),
     //          intrinsics: {fx,fy,cx,cy}(正規化), color: ImageData(元解像度), width, height }
-    // opts: { marginPx, jumpTol, frontDispLimit, maxDepthFactor, holePreclaimPx, farPriorityPx }
+    // opts: { marginPx, jumpTol, holePreclaimPx, farPriorityPx }
     // 戻り値: { worldPos: Float32[H*W*4], colorTex, validMask: Uint8, width, height, stats } | null
     function generate(input, opts) {
         const { depth, validMask, holeMask, intrinsics, width: W, height: H } = input;
@@ -65,8 +64,6 @@ const Backfill = (function () {
         // viewer.removeInvalidAndDiscontinuousFaces の relativeDepthThreshold と同じ既定値。
         // これを超える段差で面が除去され隙間が開くため、同じ基準で種を検出する。
         const jumpTol = (opts && opts.jumpTol) || 0.10;
-        const frontDispLimit = Math.max(0.001, (opts && opts.frontDispLimit) || 1.0);
-        const maxDepthFactor = Math.max(1.0, (opts && opts.maxDepthFactor) || 4.0);
         const COLLAR_PX = 4;      // 奥面への食い込み幅（継ぎ目を主メッシュの裏に隠す）
         const PUSH_BASE = 0.015;  // 層全体の基礎押し込み（z-fighting とクラック回避）
         const PUSH_BACK = 0.04;   // 種から離れるほど追加で奥へ押し込む最大比率
@@ -204,13 +201,13 @@ const Backfill = (function () {
             }
         }
 
-        // 色の基準（元解像度→モデル解像度）。BFS での種色伝播に使う。
+        // 色の基準（元解像度→モデル解像度）。種の色の伝播に使う。
         const colorBase = resampleColor(input.color, W, H);
 
         // ---- 1e. 種の depth/色をロバスト化（突出画素・混色・縞の無視）----
         // エッジ直上の種は、前景との混色や、わずかに残った中間段差
         // （＝背景の台地より手前に突出した薄い帯）を含みやすい。これらは段差で別ラベルに
-        // なり、前景に隣接するため BFS で勝ってしまい、手前へ伸びる・縞になる原因になる。
+        // なり、前景に隣接するため割り当てで勝ってしまい、手前へ伸びる・縞になる原因になる。
         // 各種の近傍窓で「最も奥の台地」を推定し、その台地の深度・色に置き換える:
         //   1. 窓内の有効画素の disparity から far 側(10%ile)を台地の目安 dfar とする
         //   2. dfar 近傍（disp <= dfar*(1+jumpTol)）＝台地の帯だけを集める
@@ -273,130 +270,6 @@ const Backfill = (function () {
             }
         }
 
-        // ---- 1f. ラベル毎の disparity 平面フィット ----
-        // 等深度（disparity 一定）の延長は、斜めの面（床・机・壁）で「エッジの深度のまま
-        // 手前エッジまで長く伸びる板」を作る。3D の平面はスクリーン座標に対して disparity が
-        // アフィン（1/z = a*x + b*y + c）になるため、ラベルごとに (x, y, disparity) へ平面を
-        // フィットし、延長ターゲットを「各画素のレイとそのラベル平面の交点」に置き換える。
-        // 種帯（幅 COLLAR_PX）だけでは延長方向の勾配を拘束できないので、種から台地内を
-        // FIT_SUPPORT_PX まで広げた有効画素も支持点に加える。
-        const FIT_SUPPORT_PX = 24;    // フィット支持点を台地内へ広げる距離(px)
-        const FIT_MIN_SAMPLES = 12;   // これ未満は定数（等深度）フォールバック
-        const FIT_MAX_SAMPLES = 600;  // フィットに使う支持点の上限（間引き）
-        const FIT_BAND_EXTRA = 0.5;   // 平面評価のクランプ帯: ラベル内 disparity 範囲の拡張率
-        const MERGE_TOL = 0.15;       // 2d: 相互予測の相対誤差がこれ未満なら同一面として統合
-        const JOINT_RMS_TOL = 0.08;   // 2d: 統合後の合同フィット残差の上限（超えたら取り消し）
-
-        // (x,y)→disparity の centered ridge 最小二乗 + 相対残差による外れ値1回除去。
-        // 薄い種帯で拘束の無い方向の勾配は ridge により 0（等深度）へ縮退する。
-        // lo/hi は評価時のクランプ帯（外挿の暴走防止）。
-        function fitAffine(xs, ys, ds) {
-            const n = ds.length;
-            const sorted = ds.slice().sort((a, b) => a - b);
-            const pct = (q) => sorted[Math.min(n - 1, Math.floor(n * q))];
-            const result = {
-                a: 0, b: 0, c: sorted[n >> 1], cx: 0, cy: 0, rms: 0,
-                lo: pct(0.02) / (1 + FIT_BAND_EXTRA), hi: pct(0.98) * (1 + FIT_BAND_EXTRA)
-            };
-            for (let k = 0; k < n; k++) { result.cx += xs[k]; result.cy += ys[k]; }
-            result.cx /= n; result.cy /= n;
-            if (n < FIT_MIN_SAMPLES) return result;
-            const keep = new Uint8Array(n).fill(1);
-            for (let pass = 0; pass < 2; pass++) {
-                let cx = 0, cy = 0, cd = 0, m = 0;
-                for (let k = 0; k < n; k++) if (keep[k]) { cx += xs[k]; cy += ys[k]; cd += ds[k]; m++; }
-                if (m < FIT_MIN_SAMPLES) break;   // 外れ値除去で減りすぎたら前パスの結果を使う
-                cx /= m; cy /= m; cd /= m;
-                let sxx = 0, sxy = 0, syy = 0, sxd = 0, syd = 0;
-                for (let k = 0; k < n; k++) {
-                    if (!keep[k]) continue;
-                    const dx = xs[k] - cx, dy = ys[k] - cy, dd = ds[k] - cd;
-                    sxx += dx * dx; sxy += dx * dy; syy += dy * dy;
-                    sxd += dx * dd; syd += dy * dd;
-                }
-                const lam = 1e-3 * (sxx + syy) * 0.5 + 1e-12;
-                const det = (sxx + lam) * (syy + lam) - sxy * sxy;
-                result.a = ((syy + lam) * sxd - sxy * syd) / det;
-                result.b = ((sxx + lam) * syd - sxy * sxd) / det;
-                result.c = cd; result.cx = cx; result.cy = cy;
-                const absr = [];
-                let sq = 0, mm = 0;
-                for (let k = 0; k < n; k++) {
-                    if (!keep[k]) continue;
-                    const r = (ds[k] - (result.a * (xs[k] - cx) + result.b * (ys[k] - cy) + cd)) / ds[k];
-                    absr.push(Math.abs(r)); sq += r * r; mm++;
-                }
-                result.rms = Math.sqrt(sq / mm);
-                if (pass === 1) break;
-                absr.sort((p, q) => p - q);
-                const thr = Math.max(3 * absr[absr.length >> 1], 0.01);
-                for (let k = 0; k < n; k++) {
-                    if (!keep[k]) continue;
-                    const r = Math.abs(ds[k] - (result.a * (xs[k] - cx) + result.b * (ys[k] - cy) + result.c)) / ds[k];
-                    if (r > thr) keep[k] = 0;
-                }
-            }
-            return result;
-        }
-
-        // 支持点の収集: 各ラベルの種（robust disparity）+ 種から台地内へ広げた有効画素（raw disparity）
-        const sampX = [], sampY = [], sampD = [];
-        for (let l = 0; l < labelCount; l++) { sampX.push([]); sampY.push([]); sampD.push([]); }
-        for (let i = 0; i < N; i++) {
-            if (!seed[i]) continue;
-            const l = label[i];
-            sampX[l].push(i % W); sampY[l].push((i / W) | 0); sampD[l].push(seedDispRobust[i]);
-        }
-        {
-            const sdist = new Int32Array(N).fill(-1);
-            const slab = new Int32Array(N).fill(-1);
-            let head = 0, tail = 0;
-            for (let i = 0; i < N; i++) if (seed[i]) { sdist[i] = 0; slab[i] = label[i]; queue[tail++] = i; }
-            while (head < tail) {
-                const i = queue[head++];
-                if (sdist[i] >= FIT_SUPPORT_PX) continue;
-                const x = i % W, y = (i / W) | 0;
-                const di = invDisp[i];
-                for (let k = 0; k < 4; k++) {
-                    const dx = DX4[k], dy = DY4[k];
-                    const nx = x + dx, ny = y + dy;
-                    if (nx < 0 || nx >= W || ny < 0 || ny >= H) continue;
-                    const j = ny * W + nx;
-                    if (sdist[j] >= 0 || !validMask[j]) continue;
-                    const dj = invDisp[j];
-                    const hi = Math.max(di, dj), lo = Math.min(di, dj);
-                    if (hi > lo * (1 + jumpTol)) continue;   // 台地の外（段差越え）は含めない
-                    sdist[j] = sdist[i] + 1;
-                    slab[j] = slab[i];
-                    sampX[slab[j]].push(nx); sampY[slab[j]].push(ny); sampD[slab[j]].push(dj);
-                    queue[tail++] = j;
-                }
-            }
-        }
-        const planes = new Array(labelCount);
-        for (let l = 0; l < labelCount; l++) {
-            const xs = sampX[l], ys = sampY[l], ds = sampD[l];
-            if (ds.length > FIT_MAX_SAMPLES) {
-                const step = Math.ceil(ds.length / FIT_MAX_SAMPLES);
-                const fx = [], fy = [], fd = [];
-                for (let k = 0; k < ds.length; k += step) { fx.push(xs[k]); fy.push(ys[k]); fd.push(ds[k]); }
-                planes[l] = fitAffine(fx, fy, fd);
-            } else {
-                planes[l] = fitAffine(xs, ys, ds);
-            }
-        }
-
-        // 延長ターゲット: ラベル平面のこの画素での disparity（クランプ帯つき）。
-        // 前景の裏かどうかは見ない（BFS の isForeground 判定や奥側優先の比較に使うため、
-        // カーテンクランプは節3の出力時にのみ適用する）。
-        function targetDisp(l, j) {
-            const P = planes[l];
-            const x = j % W, y = (j / W) | 0;
-            let v = P.a * (x - P.cx) + P.b * (y - P.cy) + P.c;
-            if (v < P.lo) v = P.lo; else if (v > P.hi) v = P.hi;
-            return v;
-        }
-
         // カーテンクランプ: 前景の下では「局所前景のすぐ裏」より手前に出さない。
         // 前景シルエット際で fill が前景の背中へ寄るため、視点を振ったときの
         // 開き幅（∝ 前景と fill の disparity 差）が小さくなる。
@@ -406,10 +279,10 @@ const Backfill = (function () {
             return v > cap ? cap : v;
         }
 
-        // ---- 2. 種からマージン付き BFS（最寄り奥側エッジの延長を割り当て）----
-        // 多源 BFS で各種から disparity・ラベル・色を同時に伝播する。各穴/前景画素は
-        // 「最も近い奥側エッジ」に割り当てられ、その背景面の等深度延長になる。前景を
-        // 挟んだ反対側の背景とは別ラベルなので、深度も色も混ざらない。
+        // ---- 2. 種から背景面を割り当てる（最大 marginPx）----
+        // 各種から disparity・ラベル・色を同時に伝播する。各穴/前景画素は、種からの
+        // コストが最小の背景面に割り当てられる。ここでの深度は種の値の
+        // ままの仮の値で、割り当ての比較にだけ使う。実際の深度は節3で決める。
         const synth = new Uint8Array(N);
         const dist = new Int32Array(N).fill(-1);
         const bgDisp = new Float32Array(N);
@@ -464,7 +337,7 @@ const Backfill = (function () {
                         if (nx < 0 || nx >= W || ny < 0 || ny >= H) continue;
                         const j = ny * W + nx;
                         if (!holeMask[j]) continue;
-                        const candidate = targetDisp(label[i], j);
+                        const candidate = bgDisp[i];
                         if (dist[j] >= 0 && !(candidate < bgDisp[j] / (1 + jumpTol))) continue;
                         if (candSrc[j] < 0) {
                             candSrc[j] = i;
@@ -500,31 +373,52 @@ const Backfill = (function () {
             }
         }
 
-        let head = 0, tail = 0;
-        for (let k = 0; k < seedListLen; k++) queue[tail++] = seedList[k];
-        for (let k = 0; k < preclaimOrderLen; k++) queue[tail++] = preclaimOrder[k];
-        while (head < tail) {
-            const i = queue[head++];
-            if (dist[i] >= marginPx) continue;
-            const x = i % W, y = (i / W) | 0;
-            for (let k = 0; k < 4; k++) {
-                const dx = DX4[k], dy = DY4[k];
-                const nx = x + dx, ny = y + dy;
-                if (nx < 0 || nx >= W || ny < 0 || ny >= H) continue;
-                const j = ny * W + nx;
-                if (dist[j] >= 0) continue;
-                const isHole = holeMask[j] === 1;
-                const isForeground = validMask[j] === 1 &&
-                    invDisp[j] > bgDisp[i] * (1 + jumpTol);
-                if (!isHole && !isForeground) continue;
-                dist[j] = dist[i] + 1;
-                inherit(j, i);
-                // 等深度コピーではなく、割り当てラベル平面のこの画素での disparity を延長ターゲットにする
-                bgDisp[j] = targetDisp(label[j], j);
-                synth[j] = 1;
-                filledPx++;
-                queue[tail++] = j;
+        // 見えている幅が広く、前景から奥へ離れた背景面ほど遠くまで延ばす。距離だけで決めると、
+        // 前景の横に覗く小さな物（葉・椅子の背など）が、壁や床より先に前景の裏へ長く延びる。
+        const MIN_NEARNESS = 0.4;      // 前景との disparity 比の下限。空などの遠景が勝ちすぎるのを防ぐ
+        const extent = visibleExtent();
+        const buckets = new Map();     // 到達コスト（整数）-> 画素
+        const cost = new Float64Array(N).fill(Infinity);
+        const COST_SCALE = 1024;
+        let maxBucket = 0;
+        const enqueue = (i, c) => {
+            cost[i] = c;
+            const b = Math.floor(c * COST_SCALE);
+            if (!buckets.has(b)) buckets.set(b, []);
+            buckets.get(b).push(i);
+            if (b > maxBucket) maxBucket = b;
+        };
+        for (let k = 0; k < seedListLen; k++) enqueue(seedList[k], 0);
+        for (let k = 0; k < preclaimOrderLen; k++) {
+            const i = preclaimOrder[k];
+            enqueue(i, 0);
+        }
+        for (let b = 0; b <= maxBucket; b++) {
+            const bucket = buckets.get(b);
+            if (!bucket) continue;
+            for (let q = 0; q < bucket.length; q++) {   // 処理中に同じ段へ追加されることがある
+                const i = bucket[q];
+                if (Math.floor(cost[i] * COST_SCALE) !== b || dist[i] >= marginPx) continue;
+                const x = i % W, y = (i / W) | 0;
+                for (let k = 0; k < 4; k++) {
+                    const nx = x + DX4[k], ny = y + DY4[k];
+                    if (nx < 0 || nx >= W || ny < 0 || ny >= H) continue;
+                    const j = ny * W + nx;
+                    if (seed[j]) continue;
+                    const nearness = Math.max(MIN_NEARNESS, validMask[j] ? bgDisp[i] / invDisp[j] : 0);
+                    const c = cost[i] + nearness * nearness / extent[k][root[i]];
+                    if (c >= cost[j]) continue;
+                    const isForeground = validMask[j] === 1 && invDisp[j] > bgDisp[i] * (1 + jumpTol);
+                    if (!holeMask[j] && !isForeground) continue;
+                    if (dist[j] < 0) filledPx++;
+                    dist[j] = dist[i] + 1;
+                    inherit(j, i);
+                    bgDisp[j] = bgDisp[i];
+                    synth[j] = 1;
+                    enqueue(j, c);
+                }
             }
+            buckets.delete(b);
         }
         if (filledPx === 0) {
             console.log('[Backfill] seeds found but nothing to fill', { seedCount });
@@ -535,7 +429,7 @@ const Backfill = (function () {
         for (let i = 0; i < N; i++) if (synth[i]) synthList[synthListLen++] = i;
 
         // ---- 2b. 局所的な奥側優先 ----
-        // 多源 BFS は最寄り seed が勝つため、手前寄りの seed が細い帯として奥穴へ伸びることがある。
+        // 近い seed が勝ちやすいため、手前寄りの seed が細い帯として奥穴へ伸びることがある。
         // ただし全体を最奥1枚に吸わせると別の破綻になる。そこで「近傍から届く、明確に奥の
         // label」だけが最大 farPriorityPx ぶん割り当てを奪えるようにする。
         // 1 pass = 1px の同時更新なので、奥優先は局所に留まり、遠方の最奥面は全域へ届かない。
@@ -566,94 +460,49 @@ const Backfill = (function () {
                     const i = changed[k], j = sources[k];
                     if (!(bgDisp[j] < bgDisp[i] / (1 + jumpTol))) continue;
                     inherit(i, j);
-                    bgDisp[i] = targetDisp(label[i], i);
+                    bgDisp[i] = bgDisp[j];
                     dist[i] = Math.min(marginPx, Math.max(0, dist[j]) + 1);
                     farPriorityOverrides++;
                 }
             }
         }
 
-        // ---- 2d. 共面ラベルのブリッジ統合 ----
-        // 前景を挟んで左右に分かれた同一面（例: 前景の両側に見える同じ壁・床）は 1d で
-        // 別ラベルになり、延長同士が穴の中央でぶつかる disparity 段差になる。段差は
-        // メッシュ化時の視差カットで開き、視点を振ると黒い隙間として見える。
-        // 割り当てが接しているラベル対について、互いの平面が相手の重心位置の disparity を
-        // 予測し合える（相互予測誤差 < MERGE_TOL）なら同一面とみなして統合し、両ラベルの
-        // 支持点で合同フィットした1枚の平面で延長を張り直す（内部シームが消える）。
-        // 合同フィット残差が JOINT_RMS_TOL を超える組は誤統合として取り消す。
-        let mergedGroups = 0, mergedLabels = 0;
+        // ---- 2d. 割り当て境界の整形 ----
+        // 種ごとに延びる距離が違うため、背景面どうしの境目が1px幅のギザギザになる。
+        // 段差のある境目では手前から奥への細い筋に見えるので、3x3 の多数決でならす。
         {
-            // 割り当て済み領域（synth ∪ seed）内で接触しているラベル対を数える
-            const pairCounts = new Map();
-            for (let y = 0; y < H; y++) {
-                for (let x = 0; x < W; x++) {
-                    const i = y * W + x;
-                    if (!synth[i] && !seed[i]) continue;
-                    const la = label[i];
-                    for (let k = 0; k < 2; k++) {
-                        const nx = x + (k === 0 ? 1 : 0), ny = y + (k === 0 ? 0 : 1);
-                        if (nx >= W || ny >= H) continue;
+            const SMOOTH_PASSES = 6;
+            const next = new Int32Array(synthListLen);   // 引き継ぎ元の画素。-1 = 変更なし
+            for (let p = 0; p < SMOOTH_PASSES; p++) {
+                let changed = false;
+                for (let s = 0; s < synthListLen; s++) {
+                    const i = synthList[s], x = i % W, y = (i / W) | 0;
+                    next[s] = -1;
+                    let same = 0, other = -1, votes = 0;
+                    for (let k = 0; k < 8; k++) {
+                        const nx = x + DX8[k], ny = y + DY8[k];
+                        if (nx < 0 || nx >= W || ny < 0 || ny >= H) continue;
                         const j = ny * W + nx;
                         if (!synth[j] && !seed[j]) continue;
-                        const lb = label[j];
-                        if (la === lb) continue;
-                        const key = la < lb ? la * labelCount + lb : lb * labelCount + la;
-                        pairCounts.set(key, (pairCounts.get(key) || 0) + 1);
+                        if (label[j] === label[i]) same++;
+                        else if (votes === 0) { other = j; votes = 1; }
+                        else votes += label[j] === label[other] ? 1 : -1;
                     }
+                    if (votes > same) { next[s] = other; changed = true; }
                 }
-            }
-            // 相互予測テストに通った対を union-find でまとめる
-            const parent = new Int32Array(labelCount);
-            for (let l = 0; l < labelCount; l++) parent[l] = l;
-            const find = (l) => { while (parent[l] !== l) { parent[l] = parent[parent[l]]; l = parent[l]; } return l; };
-            for (const [key, cnt] of pairCounts) {
-                if (cnt < 3) continue;
-                const la = (key / labelCount) | 0, lb = key % labelCount;
-                const Pa = planes[la], Pb = planes[lb];
-                const predAB = Pa.a * (Pb.cx - Pa.cx) + Pa.b * (Pb.cy - Pa.cy) + Pa.c;
-                const predBA = Pb.a * (Pa.cx - Pb.cx) + Pb.b * (Pa.cy - Pb.cy) + Pb.c;
-                const errAB = Math.abs(predAB - Pb.c) / Pb.c;
-                const errBA = Math.abs(predBA - Pa.c) / Pa.c;
-                if (Math.max(errAB, errBA) >= MERGE_TOL) continue;
-                const ra = find(la), rb = find(lb);
-                if (ra !== rb) parent[rb] = ra;
-            }
-            const groups = new Map();
-            for (let l = 0; l < labelCount; l++) {
-                const r = find(l);
-                if (r === l) continue;
-                if (!groups.has(r)) groups.set(r, [r]);
-                groups.get(r).push(l);
-            }
-            const remap = new Int32Array(labelCount).fill(-1);
-            for (const [root, members] of groups) {
-                const jx = [], jy = [], jd = [];
-                for (const l of members) {
-                    const xs = sampX[l], ys = sampY[l], ds = sampD[l];
-                    const step = Math.max(1, Math.ceil(ds.length * members.length / FIT_MAX_SAMPLES));
-                    for (let k = 0; k < ds.length; k += step) { jx.push(xs[k]); jy.push(ys[k]); jd.push(ds[k]); }
-                }
-                const Pj = fitAffine(jx, jy, jd);
-                if (Pj.rms > JOINT_RMS_TOL) continue;   // 共面と言えない → このグループは統合しない
-                planes[root] = Pj;
-                for (const l of members) remap[l] = root;
-                mergedGroups++;
-                mergedLabels += members.length;
-            }
-            if (mergedGroups) {
-                for (let i = 0; i < N; i++) {
-                    if (!synth[i] && !seed[i]) continue;
-                    const r = remap[label[i]];
-                    if (r < 0) continue;
-                    label[i] = r;
-                    // 種は Dirichlet 値（robust disparity）のまま。延長側だけ合同平面で張り直す
-                    if (synth[i] && !seed[i]) bgDisp[i] = targetDisp(r, i);
+                if (!changed) break;
+                for (let s = 0; s < synthListLen; s++) {
+                    const j = next[s], i = synthList[s];
+                    // 前景より手前になる面は引き継がない
+                    if (j < 0 || (validMask[i] && !(invDisp[i] > bgDisp[j] * (1 + jumpTol)))) continue;
+                    inherit(i, j);
+                    bgDisp[i] = bgDisp[j];
                 }
             }
         }
 
         // ---- 2c. 残り穴を最寄りリムで閉じる（黒穴を消す・奥へ出さない）----
-        // BFS の margin 外に残った holeMask 画素が黒く残ると視差で穴が見える。層(synth∪seed)
+        // margin 外に残った holeMask 画素が黒く残ると視差で穴が見える。層(synth∪seed)
         // から holeMask 内へ「最も手前(=最大 disparity)のリム値」を伝播して閉じる。最寄りリムを
         // 採るので埋めた面が周囲より奥へ突き出さない。ラベル・色もそのリムから引き継ぐ。
         // 各画素は反復で「より手前のリム」が届けば更新する（単調増加＝収束）。
@@ -694,40 +543,40 @@ const Backfill = (function () {
             }
         }
 
-        // ---- 3. 深度の伸長（同一ラベル内のみ平滑化）----
-        // 初期値 = BFS で割り当てた最寄り奥側エッジの disparity（等深度延長）。
-        // 同じラベル（同じ背景面）の隣接のみで Gauss-Seidel 平滑化し、別背景面とは
-        // 繋がない。これにより深度の異なる背景を跨ぐ「膜」が張られない。各画素は反復
-        // 内で frontDispLimit / maxDepthFactor の範囲へクランプ。
+        // ---- 3. 深度の補間 ----
+        // 種の disparity を境界値にしたラプラス方程式を、背景面（ラベル）ごとに解く。
+        // 3D の平面は disparity が画面座標の1次式なので、両側に見えている床や壁はそのまま再現できる。
+        // 解は境界値の範囲を超えないため、見えている背景より手前へは伸びない。
+        // 平面を当てはめて外挿すると、壁と床のように折れた面や輪郭際の誤差で手前へ大きく伸びる。
         const disp = new Float32Array(N);
-        for (let i = 0; i < N; i++) {
-            if (seed[i]) { disp[i] = seedDispRobust[i]; continue; }  // Dirichlet も台地深度
-            if (synth[i]) disp[i] = curtainCap(i, bgDisp[i]);
+        for (let i = 0; i < N; i++) if (seed[i] || synth[i]) disp[i] = bgDisp[i];
+        solveLaplace(disp, synthList.subarray(0, synthListLen), synth, seed, label, W, H);
+        for (let k = 0; k < synthListLen; k++) {
+            const i = synthList[k];
+            disp[i] = curtainCap(i, disp[i]);              // 前景の下では局所前景のすぐ裏まで
         }
-        for (let it = 0; it < 40; it++) {
-            const forward = (it % 2) === 0;
-            for (let k = 0; k < synthListLen; k++) {
-                const i = synthList[forward ? k : synthListLen - 1 - k];
-                const x = i % W, y = (i / W) | 0;
-                let sum = 0, cnt = 0;
-                for (let n = 0; n < 4; n++) {
-                    const dx = DX4[n], dy = DY4[n];
-                    const nx = x + dx, ny = y + dy;
-                    if (nx < 0 || nx >= W || ny < 0 || ny >= H) continue;
-                    const j = ny * W + nx;
-                    if (!synth[j] && !seed[j]) continue;
-                    if (label[j] !== label[i]) continue;           // 別背景面とは混ぜない
-                    sum += disp[j]; cnt++;
+
+        // 種ごと・向きごとの、延ばす向きと反対側へ段差なしで見えている幅（px）
+        // 戻り値の [d][i] は、種 i を向き d へ延ばすときの幅
+        function visibleExtent() {
+            const out = [];
+            for (let d = 0; d < 4; d++) {
+                const run = new Int16Array(N);
+                const step = -(DY4[d] * W + DX4[d]);
+                for (let q = 0; q < N; q++) {
+                    const i = step > 0 ? N - 1 - q : q;
+                    if (!validMask[i]) continue;
+                    run[i] = 1;
+                    const nx = i % W - DX4[d], ny = ((i / W) | 0) - DY4[d];
+                    if (nx < 0 || nx >= W || ny < 0 || ny >= H || !validMask[i + step]) continue;
+                    const ratio = depth[i] / depth[i + step];
+                    if (Math.max(ratio, 1 / ratio) <= 1 + jumpTol) run[i] = Math.min(marginPx, run[i + step] + 1);
                 }
-                if (cnt === 0) continue;
-                let v = sum / cnt;
-                const maxDisp = bgDisp[i] * frontDispLimit;
-                if (v > maxDisp) v = maxDisp;                  // 既定では割り当てラベル平面より手前に出さない
-                const minDisp = bgDisp[i] / maxDepthFactor;
-                if (v < minDisp) v = minDisp;                  // 外挿の暴走防止
-                disp[i] = curtainCap(i, v);                    // 前景の下では局所前景のすぐ裏まで
+                out.push(run);
             }
+            return out;
         }
+
         // 層全体を PUSH_BASE 分、さらに種から離れるほど PUSH_BACK 分奥へ押し込む。
         // 継ぎ目は襟（1c）が主メッシュの裏に隠すため、基礎押し込みしても切れ目は見えない。
         const depthOut = new Float32Array(N);
@@ -738,7 +587,7 @@ const Backfill = (function () {
         }
 
         // ---- 5. 色の伸長（同一ラベル内・多スケールで徐々に拡散）----
-        // 初期値 = BFS で伝播した最寄り奥側エッジの中央値色（1e）。等深度延長は種色を延長
+        // 初期値 = 割り当てで伝播した奥側エッジの中央値色（1e）。そのままでは種色を延長
         // 方向へ平行に敷くため高周波エッジでは縞に見える。間隔を 16,8,4,2,1 と変える à-trous
         // 平滑化で「徐々に広がる」拡散をかけ、少ないパスで遠方まで均して縞を溶かす（別ラベル
         // とは混ぜない）。粗いスケールほど広く、細かいスケールで局所を整える。
@@ -772,7 +621,7 @@ const Backfill = (function () {
         // 折り返して重ねる。明るさは拡散色のままなので継ぎ目は出ない。
         function addMirroredDetail() {
             const DETAIL_MAX_RMS = 12; // これを超えると弱め、2倍で使わない（0..255）
-            // 種までの距離が最短になるよう、隣の種を採用していく（BFS は4近傍なので偏る）
+            // 種までの距離が最短になるよう、隣の種を採用していく（割り当ては4近傍なので偏る）
             for (let pass = 0; pass < 2; pass++) {
                 for (let q = 0; q < synthListLen; q++) {
                     const i = synthList[pass ? synthListLen - 1 - q : q];
@@ -820,7 +669,7 @@ const Backfill = (function () {
                     const m = my * W + mx;
                     if (!usable(m)) continue;
                     // 折り返し先が同じ背景面の上にあるときだけ使う
-                    const expect = targetDisp(label[i], m);
+                    const expect = seedDispRobust[r];
                     if (Math.abs(invDisp[m] - expect) > 2 * jumpTol * expect) continue;
                     const lw = low[m * 4 + 3];
                     if (!(lw > 0)) continue;
@@ -869,16 +718,12 @@ const Backfill = (function () {
             ...stats,
             marginPx,
             jumpTol,
-            frontDispLimit,
-            maxDepthFactor,
             holePreclaimPx,
             holePreclaimFilled,
             holePreclaimOverrides,
             farPriorityPx,
             farPriorityOverrides,
             labels: labelCount,
-            mergedGroups,
-            mergedLabels,
             size: `${W}x${H}`
         });
         return {
@@ -889,6 +734,37 @@ const Backfill = (function () {
             height: H,
             stats
         };
+    }
+
+    // list の画素について、同じラベルの4近傍の平均になる値を求める（seed は固定、領域の外は勾配0）。
+    // 広い間隔から順に均して大まかな形を作り、SOR で仕上げる
+    function solveLaplace(value, list, synth, seed, label, W, H) {
+        const n = list.length;
+        const near = new Int32Array(n * 4);
+        const relax = (spacing, passes, omega) => {
+            for (let k = 0; k < n; k++) {
+                const i = list[k], x = i % W, y = (i / W) | 0;
+                for (let d = 0; d < 4; d++) {
+                    const nx = x + DX4[d] * spacing, ny = y + DY4[d] * spacing;
+                    const j = ny * W + nx;
+                    const ok = nx >= 0 && nx < W && ny >= 0 && ny < H &&
+                        (synth[j] || seed[j]) && label[j] === label[i];
+                    near[k * 4 + d] = ok ? j : i;   // 外は自分自身 = 勾配0
+                }
+            }
+            for (let p = 0; p < passes; p++) {
+                for (let q = 0; q < n; q++) {
+                    const k = p % 2 ? n - 1 - q : q, i = list[k];
+                    if (seed[i]) continue;
+                    let sum = 0, count = 0;
+                    for (let d = k * 4; d < k * 4 + 4; d++) if (near[d] !== i) { sum += value[near[d]]; count++; }
+                    if (count) value[i] += omega * (sum / count - value[i]);
+                }
+            }
+        };
+        for (let spacing = 64; spacing > 1; spacing /= 2) relax(spacing, 6, 1);
+        relax(1, 60, 1.9);
+        relax(1, 4, 1);
     }
 
     return { generate };

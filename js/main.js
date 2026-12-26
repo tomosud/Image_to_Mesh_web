@@ -307,16 +307,6 @@
         return Number.isFinite(value) ? value : 0.5;
     }
 
-    function getBackfillFrontClamp() {
-        const value = parseFloat($('backfillFrontClamp').value);
-        return Number.isFinite(value) ? value : 1.0;
-    }
-
-    function getBackfillFarClamp() {
-        const value = parseFloat($('backfillFarClamp').value);
-        return Number.isFinite(value) ? value : 4.0;
-    }
-
     function getBackfillHolePreclaimPx() {
         const value = parseInt($('backfillHolePreclaim').value, 10);
         return Number.isFinite(value) ? Math.max(0, value) : 3;
@@ -349,11 +339,6 @@
 
     function updateBackfillParallaxCutLabel() {
         $('backfillParallaxCutValue').textContent = `${getBackfillParallaxCutK().toFixed(2)}x`;
-    }
-
-    function updateBackfillClampLabels() {
-        $('backfillFrontClampValue').textContent = `${getBackfillFrontClamp().toFixed(2)}x`;
-        $('backfillFarClampValue').textContent = `${getBackfillFarClamp().toFixed(1)}x`;
     }
 
     function updateBackfillHolePreclaimLabel() {
@@ -390,8 +375,6 @@
                 height
             }, {
                 marginPx: getBackfillMarginPx(),
-                frontDispLimit: getBackfillFrontClamp(),
-                maxDepthFactor: getBackfillFarClamp(),
                 holePreclaimPx: getBackfillHolePreclaimPx(),
                 farPriorityPx: getBackfillFarPriorityPx()
             });
@@ -650,14 +633,6 @@
             updateBackfillParallaxCutLabel();
             Viewer.setBackfillParallaxCutK(getBackfillParallaxCutK());
         });
-        $('backfillFrontClamp').addEventListener('input', (e) => {
-            updateBackfillClampLabels();
-        });
-        $('backfillFrontClamp').addEventListener('change', updateBackfill);
-        $('backfillFarClamp').addEventListener('input', (e) => {
-            updateBackfillClampLabels();
-        });
-        $('backfillFarClamp').addEventListener('change', updateBackfill);
         $('backfillHolePreclaim').addEventListener('input', (e) => {
             updateBackfillHolePreclaimLabel();
         });
@@ -717,7 +692,6 @@
 
         updateFillMarginLabel();
         updateBackfillParallaxCutLabel();
-        updateBackfillClampLabels();
         updateBackfillHolePreclaimLabel();
         updateBackfillFarPriorityLabel();
         Viewer.setBackfillParallaxCutK(getBackfillParallaxCutK());

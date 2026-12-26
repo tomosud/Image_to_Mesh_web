@@ -155,14 +155,14 @@ Backfill creates a second background layer behind depth-edge silhouettes.
 - Range: `0.5%` to `50%`
 - Default: `25%`
 - The UI also shows the equivalent processing-grid pixel distance in parentheses after an image is loaded
+- Depth is interpolated from the visible background around the silhouette, so the fill never comes closer than that background
+- Wide, distant surfaces extend farther than small objects next to the silhouette
 - Colors spread from the background, and fine background texture is mirrored into the fill so it does not look flat
 - Increasing the value extends both the backfill mesh area and its generated texture farther behind foreground silhouettes
 - **Backfill Parallax Cut** controls only the backfill mesh face cut. It is a multiplier of scene median disparity, default `0.50x`
 - Higher values keep more backfill connected; lower values cut foreground-facing smears more aggressively
-- **Backfill Front Clamp** limits generated disparity relative to the assigned background edge, default `1.00x`
-- **Backfill Far Clamp** limits generated depth relative to the assigned background edge, default `4.0x`
 - **Backfill Hole Preclaim** pre-claims black hole pixels from edge seeds with deeper labels winning collisions, default `3px`; set `0` to disable
-- **Backfill Far Priority** lets deeper labels locally override nearer labels after BFS, default `12px`; set `0` to disable
+- **Backfill Far Priority** lets deeper labels locally override nearer labels after assignment, default `12px`; set `0` to disable
 
 ### Small Component Faces
 
